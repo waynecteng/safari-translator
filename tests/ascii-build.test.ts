@@ -1,0 +1,32 @@
+import fs from "node:fs"
+import path from "node:path"
+import vm from "node:vm"
+import { describe, expect, it } from "vitest"
+import { assertPureAscii, escapeAllNonAsciiToUnicodeEscapes } from "../scripts/ascii-only"
+
+describe("Safari MV2 ASCII build safeguard", () => {
+  it("escapes BMP and astral Unicode characters into valid pure-ASCII JS", () => {
+    const sample = `const msg = "中文提示 ✅ 与 ￼ 哨兵";`
+    const escaped = escapeAllNonAsciiToUnicodeEscapes(sample)
+
+    assertPureAscii(escaped, "sample")
+    expect(escaped).not.toContain("中文")
+    expect(escaped).toContain("\\u4e2d\\u6587")
+
+    const fn = new Function(`${escaped} return msg;`)
+    expect(fn()).toBe("中文提示 ✅ 与 ￼ 哨兵")
+  })
+
+  it("verifies built dist scripts exist, are pure ASCII, and parse as classic scripts", () => {
+    const distDir = path.resolve(import.meta.dirname, "../dist")
+    expect(fs.existsSync(distDir)).toBe(true)
+
+    for (const rel of ["content.js", "background.js"]) {
+      const full = path.join(distDir, rel)
+      expect(fs.existsSync(full)).toBe(true)
+      const code = fs.readFileSync(full, "utf8")
+      assertPureAscii(code, rel)
+      expect(() => new vm.Script(code, { filename: rel })).not.toThrow()
+    }
+  })
+})

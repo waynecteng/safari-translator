@@ -1,0 +1,191 @@
+import { z } from "zod"
+import type { OpenAIConfig, TranslateItem } from "@/shared/schema"
+import { ProxyFetchError, proxyFetchJson } from "../proxy-fetch"
+import { BatchCountMismatchError } from "./google"
+
+const BATCH_SEPARATOR = "\n\n%%\n\n"
+const BATCH_SPLIT_RE = /\n*\s*%%\s*\n*/
+const THINK_BLOCK_RE = /<think>[\s\S]*?<\/think>/gi
+
+const OpenAIChoiceSchema = z.object({
+  message: z.object({
+    content: z.string().nullable().optional(),
+  }),
+})
+
+const OpenAIChatResponseSchema = z.object({
+  choices: z.array(OpenAIChoiceSchema).min(1),
+})
+
+const OllamaNativeResponseSchema = z.object({
+  message: z.object({
+    content: z.string(),
+  }),
+})
+
+export function buildEndpointUrl(baseUrl: string): { url: string; isOllamaNative: boolean } {
+  const trimmed = baseUrl.replace(/\/+$/, "")
+  if (trimmed.endsWith("/api/chat")) {
+    return { url: trimmed, isOllamaNative: true }
+  }
+  try {
+    const parsed = new URL(trimmed)
+    const cleanPath = parsed.pathname.replace(/\/+$/, "")
+    // Ollama default port 11434 serves /api/chat directly with native `think: false` and `keep_alive`
+    if (
+      parsed.port === "11434" &&
+      (cleanPath === "" || cleanPath === "/v1" || cleanPath === "/v1/chat/completions")
+    ) {
+      return { url: `${parsed.origin}/api/chat`, isOllamaNative: true }
+    }
+  } catch {
+    // Non-absolute fallback handled below
+  }
+  if (trimmed.endsWith("/chat/completions")) {
+    return { url: trimmed, isOllamaNative: false }
+  }
+  return { url: `${trimmed}/chat/completions`, isOllamaNative: false }
+}
+
+function buildSystemPrompt(options: {
+  sourceLang: string
+  targetLang: string
+  isBatch: boolean
+  isHtml: boolean
+}): string {
+  const formatRule = options.isHtml
+    ? "Preserve every HTML tag and its attributes verbatim; only translate visible prose inside or between tags."
+    : "Preserve every placeholder token formatted like {{0}}, {{1}}, etc. verbatim and do not wrap the output in markdown."
+  const batchRule = options.isBatch
+    ? "You will receive multiple numbered segments separated strictly by a line containing %%. Return ONLY the translated segments separated by %% on its own line in the exact same order and count."
+    : "Return ONLY the translated text with zero explanations or preamble."
+  const sourceDesc = options.sourceLang === "auto" ? "the detected source language" : options.sourceLang
+  return `You are a precise translation engine translating from ${sourceDesc} into ${options.targetLang}. ${formatRule} ${batchRule}`
+}
+
+function stripThinkingAndFences(raw: string): string {
+  return raw
+    .replace(THINK_BLOCK_RE, "")
+    .replace(/^```(?:html|text|markdown)?\s*\n?/i, "")
+    .replace(/\n?```$/i, "")
+    .trim()
+}
+
+export async function translateWithOpenAI(options: {
+  config: OpenAIConfig
+  items: readonly TranslateItem[]
+  sourceLang: string
+  targetLang: string
+  signal?: AbortSignal | undefined
+  timeoutMs?: number | undefined
+}): Promise<string[]> {
+  if (options.items.length === 0) return []
+
+  const isBatch = options.items.length > 1
+  const isHtml = options.items.some((it) => it.format === "html")
+  const userContent = isBatch
+    ? options.items.map((it) => it.text).join(BATCH_SEPARATOR)
+    : options.items[0]!.text
+
+  const systemPrompt = buildSystemPrompt({
+    sourceLang: options.sourceLang,
+    targetLang: options.targetLang,
+    isBatch,
+    isHtml,
+  })
+
+  const { url, isOllamaNative } = buildEndpointUrl(options.config.baseUrl)
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  }
+  if (options.config.apiKey.trim().length > 0) {
+    headers["Authorization"] = `Bearer ${options.config.apiKey.trim()}`
+  }
+
+  const baseBody = isOllamaNative
+    ? {
+        model: options.config.model,
+        stream: false,
+        keep_alive: "10m",
+        options: { temperature: options.config.temperature },
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userContent },
+        ],
+      }
+    : {
+        model: options.config.model,
+        stream: false,
+        temperature: options.config.temperature,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userContent },
+        ],
+      }
+
+  const bodyWithNoThink = !options.config.disableThinking
+    ? baseBody
+    : isOllamaNative
+      ? { ...baseBody, think: false }
+      : { ...baseBody, reasoning_effort: "none" }
+
+  const timeoutMs = options.timeoutMs ?? 60_000
+  let rawJson: unknown
+  try {
+    rawJson = await proxyFetchJson(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(bodyWithNoThink),
+      timeoutMs,
+      signal: options.signal,
+    })
+  } catch (err) {
+    // Some strict OpenAI-compatible gateways reject extra reasoning_effort/think keys with 400
+    const isRejectedThinkField =
+      options.config.disableThinking &&
+      err instanceof ProxyFetchError &&
+      err.kind === "http" &&
+      err.statusCode === 400 &&
+      /think|reasoning|unrecognized|extra|unknown|unsupported/i.test(err.message)
+
+    if (!isRejectedThinkField) throw err
+
+    rawJson = await proxyFetchJson(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(baseBody),
+      timeoutMs,
+      signal: options.signal,
+    })
+  }
+
+  const content = extractResponseText(rawJson, isOllamaNative)
+  const cleaned = stripThinkingAndFences(content)
+
+  if (!isBatch) {
+    return [cleaned]
+  }
+
+  const parts = cleaned.split(BATCH_SPLIT_RE).map((part) => part.trim())
+  if (parts.length !== options.items.length) {
+    throw new BatchCountMismatchError(options.items.length, parts.length)
+  }
+  return parts
+}
+
+function extractResponseText(rawJson: unknown, isOllamaNative: boolean): string {
+  if (isOllamaNative) {
+    const parsed = OllamaNativeResponseSchema.safeParse(rawJson)
+    if (parsed.success) return parsed.data.message.content
+  }
+  const openAi = OpenAIChatResponseSchema.safeParse(rawJson)
+  if (openAi.success) {
+    const text = openAi.data.choices[0]?.message.content
+    if (typeof text === "string") return text
+  }
+  const ollamaFallback = OllamaNativeResponseSchema.safeParse(rawJson)
+  if (ollamaFallback.success) {
+    return ollamaFallback.data.message.content
+  }
+  throw new Error("Unexpected response payload from OpenAI-compatible engine")
+}
