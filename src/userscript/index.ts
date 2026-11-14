@@ -1,0 +1,152 @@
+import { TranslationCache } from "@/background/cache"
+import {
+  executeEngineTest,
+  executeTranslateBatchResponse,
+  TranslationQueue,
+} from "@/background/queue"
+import contentCss from "@/content/style.css?raw"
+import { PageTranslatorSession, type SessionTransport } from "@/content/session"
+import { resolveActiveEngineConfig } from "@/shared/config"
+import type { AppSettings, DisplayMode, RuntimeMessage } from "@/shared/schema"
+import { injectPageContentCss, resolveGmBridge, type GmBridge } from "./gm-api"
+import { UserscriptSettingsStore } from "./gm-settings"
+import { installGmTransport } from "./gm-transport"
+import { mountUserscriptUi, type MountedUserscriptUi } from "./ui"
+
+const DEFAULT_TEST_SAMPLE =
+  "Streaming responses lower perceived latency for users reading long articles."
+const CLEANUP_GLOBAL_KEY = "__stUserscriptCleanup"
+
+function runSafely(fn: () => void): void {
+  try {
+    fn()
+  } catch {
+    // Ignore teardown failures on navigating or stale runtime
+  }
+}
+
+export interface UserscriptBootstrapOptions {
+  gm?: GmBridge | undefined
+  cache?: TranslationCache | undefined
+}
+
+export function bootstrapUserscript(
+  options: UserscriptBootstrapOptions = {},
+): (() => void) | undefined {
+  if (typeof document === "undefined" || typeof window === "undefined") return undefined
+  if (window !== window.top) return undefined
+
+  const prevCleanup = Reflect.get(globalThis, CLEANUP_GLOBAL_KEY)
+  if (typeof prevCleanup === "function") {
+    runSafely(prevCleanup as () => void)
+  }
+
+  const gm = options.gm ?? resolveGmBridge()
+  installGmTransport(gm)
+  void injectPageContentCss(contentCss, gm)
+
+  const cache = options.cache ?? new TranslationCache()
+  const queue = new TranslationQueue(cache)
+  const store = new UserscriptSettingsStore(gm)
+
+  let ui: MountedUserscriptUi | null = null
+
+  const transport: SessionTransport = {
+    onSnapshotChange: (snapshot) => {
+      ui?.notifySnapshot(snapshot)
+    },
+    sendMessage: async <T = unknown>(message: RuntimeMessage): Promise<T> => {
+      switch (message.type) {
+        case "GET_SETTINGS":
+          return (await store.getSettings()) as T
+        case "SAVE_SETTINGS":
+          await store.saveSettings(message.settings)
+          return { ok: true } as T
+        case "TRANSLATE_BATCH":
+          return (await executeTranslateBatchResponse(queue, {
+            scopeKey: message.scopeKey,
+            host: message.host,
+            sourceLang: message.sourceLang,
+            targetLang: message.targetLang,
+            engine: message.engine,
+            enableCache: message.enableCache,
+            items: message.items,
+          })) as T
+        case "CANCEL_SCOPE":
+          return { cancelled: queue.cancelScopes.cancel(message.scopeKey) } as T
+        case "PAGE_STATE_NOTIFY":
+          ui?.notifySnapshot(message.snapshot)
+          return { ok: true } as T
+        default:
+          return undefined as T
+      }
+    },
+  }
+
+  const session = new PageTranslatorSession(transport)
+
+  ui = mountUserscriptUi({
+    store,
+    actions: {
+      getSnapshot: () => session.getSnapshot(),
+      toggleTranslate: () => session.toggle(),
+      setDisplayMode: (mode: DisplayMode) => session.setDisplayMode(mode),
+      setMainContentOnly: (mainContentOnly: boolean) =>
+        session.setMainContentOnly(mainContentOnly),
+      setEngine: () => session.setEngine(),
+      testEngine: (settings: AppSettings) =>
+        executeEngineTest({
+          engine: resolveActiveEngineConfig(settings),
+          sampleText: DEFAULT_TEST_SAMPLE,
+          sourceLang: settings.sourceLang,
+          targetLang: settings.targetLang,
+        }),
+      getCacheStats: () => cache.getStats(),
+      clearCache: async () => {
+        await cache.clear()
+        return cache.getStats()
+      },
+    },
+  })
+
+  void store.load()
+
+  gm.registerMenuCommand?.("翻译 / 还原当前页面 (Alt+T)", () => {
+    void session.toggle()
+  })
+  gm.registerMenuCommand?.("打开翻译控制台 (Alt+P)", () => {
+    ui?.togglePanel()
+  })
+
+  const onPageHide = (): void => {
+    void session.revert()
+  }
+  const onPopState = (): void => {
+    session.handleRouteChange(globalThis.location?.href ?? "")
+  }
+  const onTurboLoad = (): void => {
+    session.handleRouteChange(globalThis.location?.href ?? "")
+  }
+
+  window.addEventListener("pagehide", onPageHide)
+  window.addEventListener("popstate", onPopState)
+  document.addEventListener("turbo:load", onTurboLoad)
+
+  const cleanup = (): void => {
+    if (Reflect.get(globalThis, CLEANUP_GLOBAL_KEY) === cleanup) {
+      Reflect.deleteProperty(globalThis, CLEANUP_GLOBAL_KEY)
+    }
+    runSafely(() => window.removeEventListener("pagehide", onPageHide))
+    runSafely(() => window.removeEventListener("popstate", onPopState))
+    runSafely(() => document.removeEventListener("turbo:load", onTurboLoad))
+    runSafely(() => session.dispose())
+    runSafely(() => ui?.destroy())
+  }
+
+  Reflect.set(globalThis, CLEANUP_GLOBAL_KEY, cleanup)
+  return cleanup
+}
+
+if (import.meta.env?.MODE !== "test") {
+  bootstrapUserscript()
+}

@@ -19,11 +19,13 @@ import {
   type DisplayMode,
   type PageSessionSnapshot,
   type RuntimeMessage,
-  type TranslateBatchResponse,
 } from "@/shared/schema"
 import { TranslationCache } from "./cache"
-import { ProxyFetchError } from "./proxy-fetch"
-import { defaultCallEngine, TranslationQueue } from "./queue"
+import {
+  executeEngineTest,
+  executeTranslateBatchResponse,
+  TranslationQueue,
+} from "./queue"
 
 const MENU_TOGGLE_PAGE_ID = "st-toggle-page-translation"
 const MENU_SWITCH_MODE_ID = "st-switch-display-mode"
@@ -135,31 +137,15 @@ export async function handleMessage(
     }
     case "TRANSLATE_BATCH": {
       queue.cancelScopes.bindTab(sender.tab?.id, message.scopeKey)
-      try {
-        const res = await queue.translateBatch({
-          scopeKey: message.scopeKey,
-          host: message.host,
-          sourceLang: message.sourceLang,
-          targetLang: message.targetLang,
-          engine: message.engine,
-          enableCache: message.enableCache,
-          items: message.items,
-        })
-        const out: TranslateBatchResponse = {
-          ok: true,
-          translations: res.translations,
-          fromCacheCount: res.fromCacheCount,
-        }
-        return out
-      } catch (err) {
-        const aborted = err instanceof ProxyFetchError && err.kind === "aborted"
-        const out: TranslateBatchResponse = {
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-          aborted,
-        }
-        return out
-      }
+      return executeTranslateBatchResponse(queue, {
+        scopeKey: message.scopeKey,
+        host: message.host,
+        sourceLang: message.sourceLang,
+        targetLang: message.targetLang,
+        engine: message.engine,
+        enableCache: message.enableCache,
+        items: message.items,
+      })
     }
     case "CANCEL_SCOPE": {
       const cancelled = queue.cancelScopes.cancel(message.scopeKey)
@@ -260,32 +246,12 @@ export async function handleMessage(
       }
     }
     case "UI_TEST_ENGINE": {
-      const controller = new AbortController()
-      const start = Date.now()
-      try {
-        const out = await defaultCallEngine({
-          engine: message.engine,
-          items: [
-            {
-              key: "test-1",
-              text: message.sampleText,
-              format: "text",
-              preserveLineBreaks: false,
-            },
-          ],
-          sourceLang: message.sourceLang,
-          targetLang: message.targetLang,
-          signal: controller.signal,
-          timeoutMs: 45_000,
-        })
-        return { ok: true, translated: out[0] ?? "", latencyMs: Date.now() - start }
-      } catch (err) {
-        return {
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-          latencyMs: Date.now() - start,
-        }
-      }
+      return executeEngineTest({
+        engine: message.engine,
+        sampleText: message.sampleText,
+        sourceLang: message.sourceLang,
+        targetLang: message.targetLang,
+      })
     }
     case "UI_GET_CACHE_STATS": {
       return cache.getStats()

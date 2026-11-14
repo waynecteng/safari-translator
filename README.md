@@ -27,6 +27,7 @@ safari-translator/
 ├── src/
 │   ├── background/       # Background service worker (queue, cache, engine proxies)
 │   ├── content/          # Content scripts (DOM walker, bilingual renderer, observers)
+│   ├── userscript/       # Single-file Safari Userscript entry, GM transport & Shadow DOM UI
 │   ├── popup/            # Extension toolbar popup UI (Preact)
 │   ├── options/          # Extension settings page (Preact)
 │   └── shared/           # Schemas, IPC types, config defaults, and browser polyfills
@@ -67,11 +68,23 @@ npm run typecheck
 npm run build
 ```
 
-The compiled extension assets will be generated in `dist/`.
+The compiled extension assets will be generated in `dist/`, and the standalone Userscript bundle will be generated at `dist/userscript/safari-translator.user.js`.
 
 ---
 
-## Running in Safari
+## Running via Safari Userscripts (Recommended · Zero Signing)
+
+To avoid Safari's 24-hour / restart reset on **Allow Unsigned Extensions** without a paid Apple Developer account, run the single-file script through open-source Mac App Store host **Userscripts**:
+
+1. Install **Userscripts** (by Justin Wasack, free & open-source) from the Mac App Store.
+2. Open Safari → **Settings** (`⌘,`) → **Extensions** → enable **Userscripts** and grant **All Websites** access.
+3. Click the **Userscripts** toolbar icon → **Open Save Location** (or open the **Userscripts** app) and point the script folder to `dist/userscript/`.
+4. Rebuilding with `npm run build` automatically updates `dist/userscript/safari-translator.user.js` without re-installing.
+5. In-page controls: click the right-edge draggable capsule, or use **`Alt+T`** (translate/revert), **`Alt+M`** (toggle bilingual/translation-only), **`Alt+P`** (open/close panel).
+
+---
+
+## Running as Native Safari Web Extension (Xcode)
 
 1. **Enable Developer Menu**:
    Open **Safari** → **Settings** (`⌘,`) → **Advanced** → Check **Show features for web developers** (or **Show Develop menu in menu bar**).

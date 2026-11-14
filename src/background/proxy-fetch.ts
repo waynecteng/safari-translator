@@ -20,7 +20,27 @@ export interface ProxyFetchOptions {
   signal?: AbortSignal | undefined
 }
 
-export async function proxyFetchJson(
+export type ProxyJsonTransport = (
+  url: string,
+  options: ProxyFetchOptions,
+) => Promise<unknown>
+
+/** Creates a structured HTTP ProxyFetchError with consistent retryable status classification. */
+export function buildHttpProxyError(
+  status: number,
+  statusText: string,
+  errorBody: string,
+): ProxyFetchError {
+  const retryable = status === 429 || status >= 500
+  return new ProxyFetchError(
+    "http",
+    `HTTP ${status} ${statusText}${errorBody ? `: ${errorBody.slice(0, 300)}` : ""}`,
+    status,
+    retryable,
+  )
+}
+
+async function defaultFetchProxyJson(
   url: string,
   options: ProxyFetchOptions,
 ): Promise<unknown> {
@@ -62,13 +82,7 @@ export async function proxyFetchJson(
 
     if (!response.ok) {
       const errorBody = await response.text().catch(() => "")
-      const retryable = response.status === 429 || response.status >= 500
-      throw new ProxyFetchError(
-        "http",
-        `HTTP ${response.status} ${response.statusText}${errorBody ? `: ${errorBody.slice(0, 300)}` : ""}`,
-        response.status,
-        retryable,
-      )
+      throw buildHttpProxyError(response.status, response.statusText, errorBody)
     }
 
     return await response.json()
@@ -78,4 +92,18 @@ export async function proxyFetchJson(
       options.signal.removeEventListener("abort", onParentAbort)
     }
   }
+}
+
+let activeTransport: ProxyJsonTransport = defaultFetchProxyJson
+
+/** Replaces the JSON request transport (e.g. GM.xmlHttpRequest in userscript builds); pass null to restore default fetch. */
+export function setProxyJsonTransport(transport: ProxyJsonTransport | null): void {
+  activeTransport = transport ?? defaultFetchProxyJson
+}
+
+export async function proxyFetchJson(
+  url: string,
+  options: ProxyFetchOptions,
+): Promise<unknown> {
+  return activeTransport(url, options)
 }

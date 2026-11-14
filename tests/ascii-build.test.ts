@@ -21,12 +21,26 @@ describe("Safari MV2 ASCII build safeguard", () => {
     const distDir = path.resolve(import.meta.dirname, "../dist")
     expect(fs.existsSync(distDir)).toBe(true)
 
-    for (const rel of ["content.js", "background.js"]) {
+    for (const rel of [
+      "content.js",
+      "background.js",
+      "userscript/safari-translator.user.js",
+    ]) {
       const full = path.join(distDir, rel)
       expect(fs.existsSync(full)).toBe(true)
       const code = fs.readFileSync(full, "utf8")
       assertPureAscii(code, rel)
       expect(() => new vm.Script(code, { filename: rel })).not.toThrow()
     }
+
+    const userscriptCode = fs.readFileSync(
+      path.join(distDir, "userscript/safari-translator.user.js"),
+      "utf8",
+    )
+    expect(userscriptCode.startsWith("// ==UserScript==\n")).toBe(true)
+    expect(userscriptCode).toContain("// @inject-into        content")
+    expect(userscriptCode).toContain("// @noframes")
+    expect(userscriptCode).toContain("// @grant              GM.xmlHttpRequest")
+    expect(userscriptCode).toContain("// ==/UserScript==")
   })
 })

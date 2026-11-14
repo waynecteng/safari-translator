@@ -9,6 +9,29 @@ const ROOT_DIR = path.resolve(import.meta.dirname, "..")
 const DIST_DIR = path.join(ROOT_DIR, "dist")
 const SRC_DIR = path.join(ROOT_DIR, "src")
 
+const USERSCRIPT_DIR = path.join(DIST_DIR, "userscript")
+const USERSCRIPT_FILENAME = "safari-translator.user.js"
+
+export const USERSCRIPT_HEADER = [
+  "// ==UserScript==",
+  "// @name               Safari Translator",
+  "// @namespace          https://github.com/waynecteng/safari-translator",
+  "// @version            0.1.0",
+  "// @description        Bilingual & translation-only webpage translator for Safari Userscripts (Google & OpenAI/Ollama)",
+  "// @match              *://*/*",
+  "// @run-at             document-end",
+  "// @inject-into        content",
+  "// @noframes",
+  "// @grant              GM.xmlHttpRequest",
+  "// @grant              GM_xmlhttpRequest",
+  "// @grant              GM.getValue",
+  "// @grant              GM.setValue",
+  "// @grant              GM.addStyle",
+  "// @grant              GM_registerMenuCommand",
+  "// @connect            *",
+  "// ==/UserScript==",
+].join("\n")
+
 const ALIAS = {
   "@": SRC_DIR,
 }
@@ -94,6 +117,39 @@ async function runBuild() {
     },
   })
 
+  // Pass 4: Standalone Userscript single-file bundle (content + queue + GM transport + Shadow DOM UI)
+  await build({
+    configFile: false,
+    root: ROOT_DIR,
+    publicDir: false,
+    resolve: { alias: ALIAS },
+    plugins: [preact(), asciiOnlyPlugin()],
+    define: {
+      "process.env.NODE_ENV": JSON.stringify("production"),
+    },
+    build: {
+      outDir: USERSCRIPT_DIR,
+      emptyOutDir: true,
+      minify: "esbuild",
+      cssCodeSplit: false,
+      lib: {
+        entry: path.join(SRC_DIR, "userscript/index.ts"),
+        name: "SafariTranslatorUserscript",
+        formats: ["iife"],
+        fileName: () => USERSCRIPT_FILENAME,
+      },
+      rollupOptions: {
+        output: {
+          inlineDynamicImports: true,
+        },
+      },
+    },
+  })
+
+  const userscriptPath = path.join(USERSCRIPT_DIR, USERSCRIPT_FILENAME)
+  const userscriptBody = fs.readFileSync(userscriptPath, "utf8")
+  fs.writeFileSync(userscriptPath, `${USERSCRIPT_HEADER}\n${userscriptBody}`, "utf8")
+
   verifyDistArtifacts()
 }
 
@@ -120,8 +176,12 @@ function verifyDistArtifacts() {
     if (file.endsWith(".js")) {
       const code = fs.readFileSync(file, "utf8")
       assertPureAscii(code, path.relative(DIST_DIR, file))
-      if (file === path.join(DIST_DIR, "content.js") || file === path.join(DIST_DIR, "background.js")) {
-        // Prove WebKit MV2 classic-script syntax parses without ESM import/export or Code=7 errors
+      if (
+        file === path.join(DIST_DIR, "content.js") ||
+        file === path.join(DIST_DIR, "background.js") ||
+        file === path.join(USERSCRIPT_DIR, USERSCRIPT_FILENAME)
+      ) {
+        // Prove WebKit classic-script syntax parses without ESM import/export or Code=7 errors
         new vm.Script(code, { filename: path.basename(file) })
       }
     }
@@ -159,14 +219,29 @@ function verifyDistArtifacts() {
     }
   }
 
+  const userscriptFullPath = path.join(USERSCRIPT_DIR, USERSCRIPT_FILENAME)
+  if (!fs.existsSync(userscriptFullPath)) {
+    throw new Error(`Missing built userscript: ${USERSCRIPT_FILENAME}`)
+  }
+  const userscriptDirEntries = fs.readdirSync(USERSCRIPT_DIR)
+  if (userscriptDirEntries.length !== 1 || userscriptDirEntries[0] !== USERSCRIPT_FILENAME) {
+    throw new Error(
+      `Expected only ${USERSCRIPT_FILENAME} in dist/userscript, got: ${userscriptDirEntries.join(", ")}`,
+    )
+  }
+
   const contentBytes = fs.statSync(path.join(DIST_DIR, "content.js")).size
   const bgBytes = fs.statSync(path.join(DIST_DIR, "background.js")).size
+  const userscriptBytes = fs.statSync(userscriptFullPath).size
   console.log(
-    `Build verified: total=${totalBytes}B (${allFiles.length} files), content.js=${contentBytes}B, background.js=${bgBytes}B, ASCII=OK`,
+    `Build verified: total=${totalBytes}B (${allFiles.length} files), content.js=${contentBytes}B, background.js=${bgBytes}B, userscript=${userscriptBytes}B, ASCII=OK`,
   )
 }
 
-runBuild().catch((err) => {
-  console.error(err)
-  process.exitCode = 1
-})
+const isCliEntry = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)
+if (isCliEntry) {
+  runBuild().catch((err) => {
+    console.error(err)
+    process.exitCode = 1
+  })
+}

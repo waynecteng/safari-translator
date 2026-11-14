@@ -1,5 +1,9 @@
 import { isLocalOpenAIEndpoint } from "@/shared/config"
-import type { EngineConfig, TranslateItem } from "@/shared/schema"
+import type {
+  EngineConfig,
+  TranslateBatchResponse,
+  TranslateItem,
+} from "@/shared/schema"
 import { hashTranslationKey, TranslationCache } from "./cache"
 import { BatchCountMismatchError, translateWithGoogle } from "./engines/google"
 import { translateWithOpenAI } from "./engines/openai"
@@ -531,6 +535,65 @@ export class TranslationQueue {
         out.push(singleRes[0] ?? "")
       }
       return out
+    }
+  }
+}
+
+/** Runs `queue.translateBatch` and normalizes exceptions into `TranslateBatchResponse`. */
+export async function executeTranslateBatchResponse(
+  queue: TranslationQueue,
+  input: BatchTranslateInput,
+): Promise<TranslateBatchResponse> {
+  try {
+    const res = await queue.translateBatch(input)
+    return {
+      ok: true,
+      translations: res.translations,
+      fromCacheCount: res.fromCacheCount,
+    }
+  } catch (err) {
+    const aborted = err instanceof ProxyFetchError && err.kind === "aborted"
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      aborted,
+    }
+  }
+}
+
+/** Sends a single diagnostic probe translation using `defaultCallEngine` with latency telemetry. */
+export async function executeEngineTest(options: {
+  engine: EngineConfig
+  sampleText: string
+  sourceLang: string
+  targetLang: string
+  callEngine?: typeof defaultCallEngine | undefined
+}): Promise<{ ok: boolean; translated?: string; error?: string; latencyMs: number }> {
+  const controller = new AbortController()
+  const start = Date.now()
+  const caller = options.callEngine ?? defaultCallEngine
+  try {
+    const out = await caller({
+      engine: options.engine,
+      items: [
+        {
+          key: "test-1",
+          text: options.sampleText,
+          format: "text",
+          preserveLineBreaks: false,
+        },
+      ],
+      sourceLang: options.sourceLang,
+      targetLang: options.targetLang,
+      signal: controller.signal,
+      timeoutMs: 45_000,
+    })
+    return { ok: true, translated: out[0] ?? "", latencyMs: Date.now() - start }
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      latencyMs: Date.now() - start,
     }
   }
 }

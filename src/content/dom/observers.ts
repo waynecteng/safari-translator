@@ -180,12 +180,22 @@ export class DynamicDomObserver {
           rec.target.nodeType === 1
             ? (rec.target as Element)
             : rec.target.parentElement
-        if (!targetEl || targetEl.closest(`.${BILINGUAL_WRAPPER_CLASS}`)) {
+        if (
+          !targetEl ||
+          targetEl.closest(`.${BILINGUAL_WRAPPER_CLASS}`) ||
+          targetEl.closest("[data-st-ignore]")
+        ) {
           continue
         }
         for (const added of Array.from(rec.addedNodes)) {
-          if (added.nodeType === 1 && (added as Element).classList.contains(BILINGUAL_WRAPPER_CLASS)) {
-            continue
+          if (added.nodeType === 1) {
+            const addedEl = added as Element
+            if (
+              addedEl.classList.contains(BILINGUAL_WRAPPER_CLASS) ||
+              addedEl.hasAttribute("data-st-ignore")
+            ) {
+              continue
+            }
           }
           if (added.nodeType === 1) {
             this.pendingTargets.add(targetEl.hasAttribute(TRANSLATED_ATTR) ? targetEl : (added as Element))
