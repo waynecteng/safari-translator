@@ -80,7 +80,7 @@ To avoid Safari's 24-hour / restart reset on **Allow Unsigned Extensions** witho
 2. Open Safari → **Settings** (`⌘,`) → **Extensions** → enable **Userscripts** and grant **All Websites** access.
 3. Click the **Userscripts** toolbar icon → **Open Save Location** (or open the **Userscripts** app) and point the script folder to `dist/userscript/`.
 4. Rebuilding with `npm run build` automatically updates `dist/userscript/safari-translator.user.js` without re-installing.
-5. In-page controls: click the right-edge draggable capsule, or use **`Alt+T`** (translate/revert), **`Alt+M`** (toggle bilingual/translation-only), **`Alt+P`** (open/close panel).
+5. In-page controls: single-click the right-edge draggable capsule to translate/revert directly; right-click the capsule or use **`Alt+P`** to open the settings panel (**`Alt+T`** translate/revert, **`Alt+M`** toggle bilingual/translation-only).
 
 ---
 

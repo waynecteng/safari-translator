@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { TranslationCache } from "@/background/cache"
 import { ProxyFetchError, setProxyJsonTransport } from "@/background/proxy-fetch"
 import { BILINGUAL_WRAPPER_CLASS } from "@/content/dom/filter"
-import { DEFAULT_SETTINGS } from "@/shared/config"
+import { DEFAULT_SETTINGS, STORAGE_SETTINGS_KEY } from "@/shared/config"
 import type { GmBridge } from "@/userscript/gm-api"
 import { UserscriptSettingsStore } from "@/userscript/gm-settings"
 import { createGmJsonTransport } from "@/userscript/gm-transport"
@@ -168,7 +168,7 @@ describe("Userscript UI, Shadow DOM isolation, and translation flow", () => {
     document.getElementById("st-userscript-root")?.remove()
   })
 
-  it("mounts Shadow DOM capsule, opens panel, translates bilingual and reverts via Alt+T", async () => {
+  it("one-click translates/reverts via capsule without opening panel, opens panel via right-click/Alt+P, and guards inputs", async () => {
     document.body.innerHTML = `
       <main>
         <article>
@@ -199,34 +199,60 @@ describe("Userscript UI, Shadow DOM isolation, and translation flow", () => {
     const shadow = host!.shadowRoot!
     const capsule = shadow.querySelector<HTMLButtonElement>(".st-capsule")
     expect(capsule).not.toBeNull()
+    expect(shadow.querySelector(".st-capsule-gear")).toBeNull()
+    expect(shadow.querySelector(".st-capsule-badge")).toBeNull()
 
-    // Dragging > 4px moves the capsule cleanly without popping open the panel
+    // Dragging > 4px moves the capsule cleanly without translating or opening the panel
     capsule!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0, clientY: 180 }))
     capsule!.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, button: 0, clientY: 260 }))
     capsule!.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, button: 0, clientY: 260 }))
     capsule!.click()
     await flushAsync(4)
     expect(shadow.querySelector(".st-panel")).toBeNull()
+    expect(document.body.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`).length).toBe(0)
     expect(shadow.querySelector<HTMLElement>(".st-capsule-wrap")?.style.top).toBe("260px")
 
-    // Wait out drag-click suppression window, then click capsule to open panel
+    // Single click translates directly without opening the panel
     await new Promise((resolve) => setTimeout(resolve, 170))
     capsule!.click()
-    await flushAsync(4)
-
-    const panel = shadow.querySelector<HTMLElement>(".st-panel")
-    expect(panel).not.toBeNull()
-    expect(panel?.style.getPropertyValue("--st-panel-top")).toBe("260px")
-
-    const cta = shadow.querySelector<HTMLButtonElement>(".st-cta")
-    expect(cta?.textContent).toContain("翻译当前页面")
-    cta!.click()
     await flushAsync(8)
 
+    expect(shadow.querySelector(".st-panel")).toBeNull()
     const wrappers = document.body.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)
     expect(wrappers.length).toBe(1)
     expect(wrappers[0]?.textContent).toContain("流式响应降低了长文章阅读时的感知延迟。")
     expect(shadow.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`).length).toBe(0)
+
+    // Second click reverts directly without opening the panel
+    capsule!.click()
+    await flushAsync(4)
+    expect(shadow.querySelector(".st-panel")).toBeNull()
+    expect(document.body.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`).length).toBe(0)
+
+    // Right-clicking capsule opens the secondary panel at the capsule height
+    capsule!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }))
+    await flushAsync(3)
+    const panel = shadow.querySelector<HTMLElement>(".st-panel")
+    expect(panel).not.toBeNull()
+    expect(panel?.style.getPropertyValue("--st-panel-top")).toBe("260px")
+
+    // Esc closes panel; Alt+P reopens panel cleanly
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+    await flushAsync(2)
+    expect(shadow.querySelector(".st-panel")).toBeNull()
+
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", { altKey: true, code: "KeyP", key: "π", bubbles: true }),
+    )
+    await flushAsync(2)
+    expect(shadow.querySelector(".st-panel")).not.toBeNull()
+
+    // CTA inside panel translates and Alt+T reverts
+    const cta = shadow.querySelector<HTMLButtonElement>(".st-cta")
+    expect(cta?.textContent).toContain("翻译当前页面")
+    cta!.click()
+    await flushAsync(8)
+    expect(document.body.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`).length).toBe(1)
 
     // Keyboard shortcut Alt+T (using e.code to match macOS Option key) should revert page
     window.dispatchEvent(
@@ -244,6 +270,54 @@ describe("Userscript UI, Shadow DOM isolation, and translation flow", () => {
     )
     await flushAsync(4)
     expect(document.body.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`).length).toBe(0)
+  })
+
+  it("opens panel automatically when clicking capsule hits a skipped host or error badge", async () => {
+    document.body.innerHTML = `<main><article><p>Skipped host paragraph for panel fallback test.</p></article></main>`
+    const { gm: skipGm, storage } = createMemoryGmBridge()
+    storage.set(STORAGE_SETTINGS_KEY, {
+      ...DEFAULT_SETTINGS,
+      skipRules: {
+        ...DEFAULT_SETTINGS.skipRules,
+        disabledHosts: [globalThis.location?.hostname || "localhost"],
+      },
+    })
+
+    teardown = bootstrapUserscript({ gm: skipGm, cache: new TranslationCache() })
+    await flushAsync(3)
+
+    const skipShadow = document.getElementById("st-userscript-root")!.shadowRoot!
+    skipShadow.querySelector<HTMLButtonElement>(".st-capsule")!.click()
+    await flushAsync(4)
+
+    expect(skipShadow.querySelector<HTMLElement>(".st-panel")).not.toBeNull()
+    expect(skipShadow.querySelector(".st-notice")?.textContent).toContain("当前域名已配置跳过翻译")
+
+    teardown?.()
+    teardown = undefined
+
+    // Now test network error -> red error badge (!) -> click opens panel with error notice
+    document.body.innerHTML = `<main><article><p>Network failure triggers error badge and panel inspection.</p></article></main>`
+    const { gm: errGm } = createMemoryGmBridge((details) => {
+      queueMicrotask(() => details.onerror?.({ statusText: "ECONNREFUSED" }))
+      return { abort: () => undefined }
+    })
+
+    teardown = bootstrapUserscript({ gm: errGm, cache: new TranslationCache() })
+    await flushAsync(2)
+
+    const errShadow = document.getElementById("st-userscript-root")!.shadowRoot!
+    const errCapsule = errShadow.querySelector<HTMLButtonElement>(".st-capsule")!
+    errCapsule.click()
+    await flushAsync(10)
+
+    expect(errCapsule.getAttribute("data-status")).toBe("error")
+    expect(errShadow.querySelector(".st-capsule-badge")).toBeNull()
+
+    errCapsule.click()
+    await flushAsync(3)
+    expect(errShadow.querySelector<HTMLElement>(".st-panel")).not.toBeNull()
+    expect(errShadow.querySelector('.st-notice[data-tone="error"]')?.textContent).toBeTruthy()
   })
 
   it("executes built safari-translator.user.js inside quoid/userscripts lexical Function sandbox", async () => {

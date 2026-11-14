@@ -61,10 +61,17 @@ function isEditableEventTarget(target: EventTarget | null): boolean {
 }
 
 function describeSkippedReason(reason: string): string {
+  if (reason === "blocked-host" || reason === "user-disabled-host" || reason.startsWith("user-disabled:")) {
+    return "当前域名已配置跳过翻译。"
+  }
+  if (reason.startsWith("blocked-auth-host:")) {
+    return "当前站点属于登录或鉴权域名，已自动跳过。"
+  }
   switch (reason) {
-    case "blocked-host":
-    case "user-disabled-host":
-      return "当前域名已配置跳过翻译。"
+    case "unsupported-protocol":
+      return "当前页面协议不支持翻译。"
+    case "challenge-page":
+      return "当前页面为人机验证页，已自动跳过。"
     case "non-prose-document":
       return "当前页面主要是纯代码/数据视图，已自动跳过。"
     case "empty-document":
@@ -74,36 +81,27 @@ function describeSkippedReason(reason: string): string {
   }
 }
 
-function formatStatusBadge(snapshot: PageSessionSnapshot): { label: string; title: string } {
+function formatCapsuleTitle(snapshot: PageSessionSnapshot): string {
   switch (snapshot.status) {
     case "translating":
-      return {
-        label: "...",
-        title: `正在翻译（已译 ${snapshot.translatedCount} / 待译 ${snapshot.pendingCount}）`,
-      }
+      return `正在翻译（已译 ${snapshot.translatedCount} / 待译 ${snapshot.pendingCount}）`
     case "translated":
-      return {
-        label: snapshot.displayMode === "translation-only" ? "译" : "双",
-        title: `已翻译 ${snapshot.translatedCount} 段`,
-      }
+      return `已翻译 ${snapshot.translatedCount} 段（点击还原原文 · 右键或 Option+P 打开设置）`
     case "error":
-      return {
-        label: "!",
-        title: snapshot.lastError ?? "翻译失败",
-      }
+      return `${snapshot.lastError ?? "翻译失败"}（点击打开面板查看）`
     case "idle":
-      return {
-        label: "译",
-        title: "点击打开 Safari 网页翻译面板",
+      if (snapshot.skippedReason) {
+        return `${describeSkippedReason(snapshot.skippedReason)}（点击打开面板查看）`
       }
+      return "点击一键翻译当前页面（右键浮标或 Option+P 打开设置）"
   }
 }
 
 function TranslateGlyph({ spinning }: { spinning: boolean }) {
   return (
     <svg
-      width="15"
-      height="15"
+      width="16"
+      height="16"
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
@@ -200,16 +198,18 @@ function SwitchInput({
 interface DraggableCapsuleProps {
   topPx: number
   snapshot: PageSessionSnapshot
-  panelOpen: boolean
+  busy: boolean
   onTopChange: (nextTop: number, persist: boolean, announce?: string) => void
+  onPrimaryClick: () => void
   onOpenPanel: () => void
 }
 
 function DraggableCapsule({
   topPx,
   snapshot,
-  panelOpen,
+  busy,
   onTopChange,
+  onPrimaryClick,
   onOpenPanel,
 }: DraggableCapsuleProps) {
   const buttonRef = useRef<HTMLButtonElement | null>(null)
@@ -218,6 +218,8 @@ function DraggableCapsule({
   latestTopRef.current = topPx
   const onTopChangeRef = useRef(onTopChange)
   onTopChangeRef.current = onTopChange
+  const onPrimaryClickRef = useRef(onPrimaryClick)
+  onPrimaryClickRef.current = onPrimaryClick
   const onOpenPanelRef = useRef(onOpenPanel)
   onOpenPanelRef.current = onOpenPanel
   const lastDragEndAtRef = useRef(0)
@@ -295,7 +297,7 @@ function DraggableCapsule({
     }
   }, [])
 
-  const badge = formatStatusBadge(snapshot)
+  const capsuleTitle = formatCapsuleTitle(snapshot)
 
   return (
     <div class="st-capsule-wrap" style={{ top: `${topPx}px` }}>
@@ -304,11 +306,16 @@ function DraggableCapsule({
         type="button"
         class={`st-capsule${dragging ? " dragging" : ""}`}
         data-status={snapshot.status}
-        title={badge.title}
-        aria-label={`Safari 网页翻译控制胶囊，${badge.title}，按回车打开面板，按上下方向键微调位置`}
-        aria-expanded={panelOpen}
+        data-busy={busy ? "true" : undefined}
+        aria-busy={busy || undefined}
+        title={capsuleTitle}
+        aria-label={`Safari 网页翻译一键开关，${capsuleTitle}，按回车翻译或还原，按上下方向键微调位置`}
         onClick={() => {
           if (Date.now() - lastDragEndAtRef.current < 150) return
+          onPrimaryClickRef.current()
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault()
           onOpenPanelRef.current()
         }}
         onKeyDown={(e) => {
@@ -324,7 +331,6 @@ function DraggableCapsule({
         }}
       >
         <TranslateGlyph spinning={snapshot.status === "translating"} />
-        <span class="st-capsule-badge">{badge.label}</span>
       </button>
     </div>
   )
@@ -352,6 +358,7 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
   const [testing, setTesting] = useState(false)
 
   const settingsDirtyRef = useRef(false)
+  const busyRef = useRef(false)
 
   controllerRef.current = {
     notifySnapshot: (next) => setSnapshot(next),
@@ -411,13 +418,28 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
     void actions.getCacheStats().then(setCacheStats).catch(() => undefined)
   }, [settingsOpen])
 
-  async function handleToggleTranslate(): Promise<void> {
+  async function handleToggleTranslate(): Promise<PageSessionSnapshot | undefined> {
+    if (busyRef.current) return undefined
+    busyRef.current = true
     setBusy(true)
     try {
       const next = await actions.toggleTranslate()
       setSnapshot(next)
+      return next
     } finally {
+      busyRef.current = false
       setBusy(false)
+    }
+  }
+
+  async function handleCapsulePrimaryClick(): Promise<void> {
+    if (snapshot.status === "error" || Boolean(snapshot.skippedReason)) {
+      setPanelOpen(true)
+      return
+    }
+    const next = await handleToggleTranslate()
+    if (next && (next.status === "error" || Boolean(next.skippedReason))) {
+      setPanelOpen(true)
     }
   }
 
@@ -532,8 +554,9 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
         <DraggableCapsule
           topPx={topPx}
           snapshot={snapshot}
-          panelOpen={panelOpen}
+          busy={busy}
           onTopChange={handleTopChange}
+          onPrimaryClick={() => void handleCapsulePrimaryClick()}
           onOpenPanel={() => setPanelOpen(true)}
         />
       )}
@@ -817,7 +840,7 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
             </div>
           )}
 
-          <div class="st-footer-hint">Alt+T 翻译/还原 · Alt+M 切换模式 · Alt+P 面板</div>
+          <div class="st-footer-hint">单点浮标直译/还原 · 右键浮标或 Alt+P 打开面板</div>
         </section>
       )}
     </>
