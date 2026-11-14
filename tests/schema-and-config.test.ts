@@ -7,6 +7,7 @@ import {
 } from "@/shared/config"
 import {
   addStorageChangeListener,
+  injectTabContentScript,
   queryActiveTab,
   sendRuntimeMessage,
   sendTabMessage,
@@ -17,6 +18,8 @@ import { RuntimeErrorResponseSchema, RuntimeMessageSchema } from "@/shared/schem
 
 describe("config and boundary schema validation", () => {
   it("falls back cleanly on null or corrupt stored settings", () => {
+    expect(DEFAULT_SETTINGS.mainContentOnly).toBe(true)
+    expect(parseStoredSettings({}).mainContentOnly).toBe(true)
     expect(parseStoredSettings(null)).toEqual(DEFAULT_SETTINGS)
     expect(parseStoredSettings("invalid")).toEqual(DEFAULT_SETTINGS)
     expect(parseStoredSettings({ version: 999, activeEngine: "bad" })).toEqual(DEFAULT_SETTINGS)
@@ -93,6 +96,26 @@ describe("config and boundary schema validation", () => {
     ) => void
     const changeListeners = new Set<StorageChangeFn>()
 
+    const browserTabs = {
+      sendMessage: async (...args: unknown[]) => {
+        browserCalls.push({ name: "tabs.sendMessage", argCount: args.length })
+        return { pong: true }
+      },
+      query: async (...args: unknown[]) => {
+        browserCalls.push({ name: "tabs.query", argCount: args.length })
+        return [{ id: 9 }]
+      },
+      insertCSS: async function (this: unknown, ...args: unknown[]) {
+        expect(this).toBe(browserTabs)
+        browserCalls.push({ name: "tabs.insertCSS", argCount: args.length })
+      },
+      executeScript: async function (this: unknown, ...args: unknown[]) {
+        expect(this).toBe(browserTabs)
+        browserCalls.push({ name: "tabs.executeScript", argCount: args.length })
+        return []
+      },
+    }
+
     vi.stubGlobal("browser", {
       storage: {
         local: {
@@ -119,16 +142,7 @@ describe("config and boundary schema validation", () => {
           return { ok: true }
         },
       },
-      tabs: {
-        sendMessage: async (...args: unknown[]) => {
-          browserCalls.push({ name: "tabs.sendMessage", argCount: args.length })
-          return { pong: true }
-        },
-        query: async (...args: unknown[]) => {
-          browserCalls.push({ name: "tabs.query", argCount: args.length })
-          return [{ id: 9 }]
-        },
-      },
+      tabs: browserTabs,
     })
 
     try {
@@ -137,6 +151,7 @@ describe("config and boundary schema validation", () => {
       expect(await sendRuntimeMessage({ type: "GET_SETTINGS" })).toEqual({ ok: true })
       expect(await sendTabMessage(9, { type: "CMD_GET_PAGE_STATE" })).toEqual({ pong: true })
       expect(await queryActiveTab()).toEqual({ id: 9 })
+      await injectTabContentScript(9)
 
       // Must pass standard Promise argument counts (no extra trailing callback argument)
       expect(browserCalls).toEqual([
@@ -145,6 +160,8 @@ describe("config and boundary schema validation", () => {
         { name: "runtime.sendMessage", argCount: 1 },
         { name: "tabs.sendMessage", argCount: 3 },
         { name: "tabs.query", argCount: 1 },
+        { name: "tabs.insertCSS", argCount: 2 },
+        { name: "tabs.executeScript", argCount: 2 },
       ])
 
       const received: unknown[] = []

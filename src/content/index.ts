@@ -1,5 +1,6 @@
 import "./style.css"
 import {
+  DEFAULT_SETTINGS,
   isLocalOpenAIEndpoint,
   parseStoredSettings,
   resolveActiveEngineConfig,
@@ -138,8 +139,8 @@ export function buildPrioritizedBatches(
 
 export class PageTranslatorSession {
   private status: PageSessionStatus = "idle"
-  private displayMode: DisplayMode = "bilingual"
-  private mainContentOnly = false
+  private displayMode: DisplayMode = DEFAULT_SETTINGS.displayMode
+  private mainContentOnly = DEFAULT_SETTINGS.mainContentOnly
   private translatedCount = 0
   private pendingCount = 0
   private skippedReason: string | null = null
@@ -255,7 +256,18 @@ export class PageTranslatorSession {
     return this.enqueueLifecycle(() => this.revertInternal())
   }
 
-  private async revertInternal(): Promise<void> {
+  /** Synchronously tears down observers and rendered DOM during re-injection cleanup. */
+  dispose(): void {
+    const hadPending = this.pendingCount > 0
+    this.resetLocalState()
+    if (hadPending) {
+      void sendRuntimeMessage({ type: "CANCEL_SCOPE", scopeKey: this.scopeKey }).catch(
+        () => undefined,
+      )
+    }
+  }
+
+  private resetLocalState(): void {
     this.runToken += 1
     this.abortedByError = false
     this.dynamicObserver.disconnect()
@@ -271,6 +283,10 @@ export class PageTranslatorSession {
     this.lastError = null
     this.status = "idle"
     this.lastHref = globalThis.location?.href ?? this.lastHref
+  }
+
+  private async revertInternal(): Promise<void> {
+    this.resetLocalState()
     try {
       await sendRuntimeMessage({ type: "CANCEL_SCOPE", scopeKey: this.scopeKey })
     } catch {
@@ -649,21 +665,34 @@ export class PageTranslatorSession {
   }
 }
 
-const BOOTSTRAP_GLOBAL_KEY = "__stContentBootstrapped"
+const BOOTSTRAP_CLEANUP_KEY = "__stContentCleanup"
+const LEGACY_BOOTSTRAP_GLOBAL_KEY = "__stContentBootstrapped"
 
-function markBootstrappedInWorld(): boolean {
-  if (Reflect.get(globalThis, BOOTSTRAP_GLOBAL_KEY) === true) return false
-  Reflect.set(globalThis, BOOTSTRAP_GLOBAL_KEY, true)
-  return true
+function runSafely(fn: () => void): void {
+  try {
+    fn()
+  } catch {
+    // Previous extension runtime may already be invalidated after reload
+  }
 }
 
-function bootstrapContent(): void {
-  if (typeof document === "undefined" || typeof window === "undefined") return
-  if (window !== window.top) return
-  if (!markBootstrappedInWorld()) return
+/**
+ * Mounts the top-frame translator session and replaces any stale instance
+ * left in this isolated world after extension reload or re-injection.
+ */
+export function bootstrapContent(): (() => void) | undefined {
+  if (typeof document === "undefined" || typeof window === "undefined") return undefined
+  if (window !== window.top) return undefined
+
+  const prevCleanup = Reflect.get(globalThis, BOOTSTRAP_CLEANUP_KEY)
+  if (typeof prevCleanup === "function") {
+    runSafely(prevCleanup as () => void)
+  }
+  Reflect.deleteProperty(globalThis, LEGACY_BOOTSTRAP_GLOBAL_KEY)
+
   const session = new PageTranslatorSession()
 
-  registerRuntimeMessageHandler(async (message: RuntimeMessage) => {
+  const unlistenMessages = registerRuntimeMessageHandler(async (message: RuntimeMessage) => {
     switch (message.type) {
       case "CMD_TOGGLE_TRANSLATE":
         return session.toggle()
@@ -683,15 +712,33 @@ function bootstrapContent(): void {
     }
   })
 
-  window.addEventListener("pagehide", () => {
+  const onPageHide = (): void => {
     void session.revert()
-  })
-  window.addEventListener("popstate", () => {
+  }
+  const onPopState = (): void => {
     session.handleRouteChange(globalThis.location?.href ?? "")
-  })
-  document.addEventListener("turbo:load", () => {
+  }
+  const onTurboLoad = (): void => {
     session.handleRouteChange(globalThis.location?.href ?? "")
-  })
+  }
+
+  window.addEventListener("pagehide", onPageHide)
+  window.addEventListener("popstate", onPopState)
+  document.addEventListener("turbo:load", onTurboLoad)
+
+  const cleanup = (): void => {
+    if (Reflect.get(globalThis, BOOTSTRAP_CLEANUP_KEY) === cleanup) {
+      Reflect.deleteProperty(globalThis, BOOTSTRAP_CLEANUP_KEY)
+    }
+    runSafely(unlistenMessages)
+    runSafely(() => window.removeEventListener("pagehide", onPageHide))
+    runSafely(() => window.removeEventListener("popstate", onPopState))
+    runSafely(() => document.removeEventListener("turbo:load", onTurboLoad))
+    runSafely(() => session.dispose())
+  }
+
+  Reflect.set(globalThis, BOOTSTRAP_CLEANUP_KEY, cleanup)
+  return cleanup
 }
 
 bootstrapContent()

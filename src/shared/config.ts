@@ -79,7 +79,8 @@ const SITE_PRESETS: readonly SitePreset[] = [
     ],
     supplementaryMainTargets: [
       {
-        selector: "[class*='sidebarSection__'] p[class*='description__']",
+        selector:
+          "[class*='sidebarSection__'] p[class*='description__'], [class*='SidebarSection-module_'][class*='_sidebarSection'] p[class*='SidebarAbout-module_'][class*='_description']",
         includePrecedingHeading: true,
       },
       {
@@ -151,7 +152,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sourceLang: "auto",
   targetLang: "zh-CN",
   autoTranslateDynamic: true,
-  mainContentOnly: false,
+  mainContentOnly: true,
   enableCache: true,
   openai: {
     baseUrl: "http://127.0.0.1:11434/v1",

@@ -1,7 +1,7 @@
 import "../shared/ui.css"
 import { render } from "preact"
 import { useEffect, useState } from "preact/hooks"
-import { parseStoredSettings } from "@/shared/config"
+import { DEFAULT_SETTINGS, parseStoredSettings } from "@/shared/config"
 import { openOptionsPage, sendRuntimeMessage } from "@/shared/ext"
 import {
   PageSessionSnapshotSchema,
@@ -233,7 +233,7 @@ function PopupApp() {
         <span>仅翻译主体正文</span>
         <input
           type="checkbox"
-          checked={settings?.mainContentOnly ?? false}
+          checked={settings?.mainContentOnly ?? DEFAULT_SETTINGS.mainContentOnly}
           onChange={() => void handleMainContentToggle()}
         />
       </label>

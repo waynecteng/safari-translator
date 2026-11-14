@@ -6,6 +6,7 @@ import {
   resolveSupplementaryMainTargets,
 } from "@/shared/config"
 import {
+  BILINGUAL_WRAPPER_CLASS,
   buildStructuralSkipSet,
   createStyleCache,
   evaluateElement,
@@ -14,7 +15,9 @@ import {
   selectContentRoot,
   selectContentRoots,
 } from "@/content/dom/filter"
-import { collectTranslationUnits } from "@/content/dom/traversal"
+import { extractInlineAtomPayload } from "@/content/dom/atoms"
+import { RenderManager } from "@/content/dom/render"
+import { collectTranslationUnits, type TranslationUnit } from "@/content/dom/traversal"
 import { buildPrioritizedBatches, isUnchangedTranslation } from "@/content/index"
 
 describe("page and element filter pipeline", () => {
@@ -339,5 +342,107 @@ describe("page and element filter pipeline", () => {
     document.querySelector("article")!.remove()
     const mainRoots = selectContentRoots(document, true, "github.com")
     expect(mainRoots.map((el) => el.tagName)).toEqual(["MAIN"])
+  })
+
+  it("matches authenticated GitHub ui-service SidebarSection-module About markup and keeps About heading flex layout intact", async () => {
+    document.body.innerHTML = `
+      <main id="js-repo-pjax-container">
+        <div class="CodeViewHeader-module_TJmh5a_NarrowOnly" style="display: none">
+          <div class="SidebarSection-module_TOhNLG_sidebarSection border-0">
+            <h2 id="auth-narrow-about-h" class="SidebarSection-module_TOhNLG_sectionHeading prc-Heading-Heading-MtWFE">
+              <span>
+                <span class="SidebarAbout-module_eqNI3a_aboutHeading" style="display: flex; justify-content: space-between; width: 100%">
+                  <span>About</span>
+                  <button type="button" class="SidebarAbout-module_eqNI3a_editButton" style="display: flex" aria-label="Edit repository metadata"><svg></svg></button>
+                </span>
+              </span>
+            </h2>
+            <p id="auth-narrow-about-p" class="SidebarAbout-module_eqNI3a_description prc-Text-Text-9mHv3">Lightweight Safari translation extension with bilingual and in-place modes.</p>
+          </div>
+        </div>
+        <article class="markdown-body">
+          <h1>Safari Translator</h1>
+          <p>${"A lightweight local-first Safari web extension for webpage translation. ".repeat(4)}</p>
+        </article>
+        <div class="CodeViewSidebar-module_6TmlqG_borderGrid">
+          <div class="SidebarSection-module_TOhNLG_sidebarSection OverviewSidebar-module_PLu75W_HideWhenNarrow border-0">
+            <h2 id="auth-wide-about-h" class="SidebarSection-module_TOhNLG_sectionHeading prc-Heading-Heading-MtWFE">
+              <span>
+                <span id="auth-about-flex" class="SidebarAbout-module_eqNI3a_aboutHeading" style="display: flex; justify-content: space-between; width: 100%">
+                  <span id="auth-about-label">About</span>
+                  <button type="button" class="SidebarAbout-module_eqNI3a_editButton" style="display: flex" aria-label="Edit repository metadata"><svg></svg></button>
+                </span>
+              </span>
+            </h2>
+            <p id="auth-wide-about-p" class="SidebarAbout-module_eqNI3a_description prc-Text-Text-9mHv3">Lightweight Safari translation extension with bilingual and in-place modes, powered by local LLMs (Ollama) and Google Translate.</p>
+            <div class="mt-2"><a href="#readme-ov-file"><span>Readme</span></a></div>
+            <div class="mt-2"><a href="/contact/report-content"><span>Report repository</span></a></div>
+          </div>
+          <div class="SidebarSection-module_TOhNLG_sidebarSection">
+            <h2 class="SidebarSection-module_TOhNLG_sectionHeading"><span>Releases</span></h2>
+          </div>
+        </div>
+      </main>
+    `
+
+    const roots = selectContentRoots(document, true, "github.com")
+    expect(roots.map((el) => el.id || el.tagName)).toEqual([
+      "ARTICLE",
+      "auth-narrow-about-h",
+      "auth-narrow-about-p",
+      "auth-wide-about-h",
+      "auth-wide-about-p",
+    ])
+
+    const rules = resolveEffectiveSkipRules("github.com", DEFAULT_SETTINGS.skipRules)
+    const styleCache = createStyleCache()
+    const units: TranslationUnit[] = []
+    const hiddenCandidates: Element[] = []
+
+    for (const root of roots) {
+      const res = await collectTranslationUnits({
+        root,
+        rules,
+        styleCache,
+        claimedNodes: new WeakSet<Node>(),
+      })
+      units.push(...res.units)
+      hiddenCandidates.push(...res.hiddenCandidates)
+    }
+
+    const texts = units.map((u) => u.nodes.map((n) => n.textContent ?? "").join("").trim())
+    expect(texts.filter((t) => t === "About")).toHaveLength(1)
+    expect(
+      texts.filter((t) => t.startsWith("Lightweight Safari translation extension")),
+    ).toHaveLength(1)
+    expect(texts).not.toContain("Readme")
+    expect(texts).not.toContain("Report repository")
+    expect(texts).not.toContain("Releases")
+    expect(hiddenCandidates.map((el) => el.id)).toEqual(["auth-narrow-about-h", "auth-narrow-about-p"])
+
+    const aboutUnit = units.find(
+      (u) => u.nodes.map((n) => n.textContent ?? "").join("").trim() === "About",
+    )!
+    const aboutFlex = document.getElementById("auth-about-flex")!
+    const aboutLabel = document.getElementById("auth-about-label")!
+    expect(aboutUnit.container).toBe(aboutFlex)
+    expect(aboutUnit.isInlineContainer).toBe(true)
+    expect(aboutUnit.anchorNode).toBe(aboutLabel.firstChild)
+
+    const renderManager = new RenderManager()
+    const scheduled = renderManager.commitBilingual({
+      unit: aboutUnit,
+      translatedText: "关于",
+      payload: extractInlineAtomPayload(aboutUnit.nodes, rules),
+      styleCache,
+    })
+    expect(scheduled).toBe(true)
+    await new Promise((resolve) => setTimeout(resolve, 40))
+
+    // Translation wrapper stays inside `#auth-about-label` so `#auth-about-flex` preserves its 2-item `space-between` layout
+    expect(aboutFlex.children).toHaveLength(2)
+    const wrapper = aboutLabel.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)
+    expect(wrapper?.textContent).toBe("关于")
+    expect(wrapper?.getAttribute("data-st-inline")).toBe("true")
   })
 })

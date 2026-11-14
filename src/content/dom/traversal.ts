@@ -74,7 +74,7 @@ export async function collectTranslationUnits(options: {
 
     let currentRun: UnitNode[] = []
 
-    const flushRun = (anchor: ChildNode | null) => {
+    const flushRun = () => {
       if (currentRun.length === 0) return
       const run = currentRun
       currentRun = []
@@ -82,13 +82,29 @@ export async function collectTranslationUnits(options: {
       if (isNonTranslatableText(combinedText)) return
       const first = run[0]
       if (!first) return
-      let resolvedAnchor: ChildNode = anchor ?? run[run.length - 1] ?? first
-      // Keep the anchor at direct-child level of `container` so bilingual wrappers are not buried inside <a>/<strong>
+      let resolvedAnchor: ChildNode = run[run.length - 1] ?? first
+      // Ignore trailing whitespace-only Text nodes (e.g. indentation between flex siblings) when picking the insertion anchor
+      for (let i = run.length - 1; i >= 0; i -= 1) {
+        const candidate = run[i]!
+        if (candidate.nodeType !== 3 || (candidate.textContent ?? "").trim().length > 0) {
+          resolvedAnchor = candidate
+          break
+        }
+      }
+      // Keep the anchor at direct-child level of `container` so bilingual wrappers are not buried inside <a>/<strong>,
+      // except preserve a direct-child `<span>` flex item in inline containers so justify-between header layouts stay intact.
       while (
         resolvedAnchor.parentElement &&
         resolvedAnchor.parentElement !== container &&
         container.contains(resolvedAnchor.parentElement)
       ) {
+        if (
+          preferInlineWrapper &&
+          resolvedAnchor.parentElement.parentElement === container &&
+          resolvedAnchor.parentElement.tagName === "SPAN"
+        ) {
+          break
+        }
         resolvedAnchor = resolvedAnchor.parentElement
       }
       units.push({
@@ -105,7 +121,7 @@ export async function collectTranslationUnits(options: {
       for (const child of Array.from(parent.childNodes)) {
         if (options.shouldAbort?.()) return
         if (claimedNodes.has(child)) {
-          flushRun(currentRun[currentRun.length - 1] ?? null)
+          flushRun()
           continue
         }
         if (child.nodeType === 3 /* TEXT_NODE */) {
@@ -120,12 +136,12 @@ export async function collectTranslationUnits(options: {
         const childEl = child as Element
 
         if (childEl.tagName === "BR" || childEl.tagName === "HR") {
-          flushRun(currentRun[currentRun.length - 1] ?? null)
+          flushRun()
           continue
         }
 
         if (structuralSkips.has(childEl)) {
-          flushRun(currentRun[currentRun.length - 1] ?? null)
+          flushRun()
           continue
         }
 
@@ -138,13 +154,13 @@ export async function collectTranslationUnits(options: {
           if (isInlineAtomElement(childEl, options.rules)) {
             currentRun.push(childEl)
           } else {
-            flushRun(currentRun[currentRun.length - 1] ?? null)
+            flushRun()
           }
           continue
         }
 
         if (decision.isBlock) {
-          flushRun(currentRun[currentRun.length - 1] ?? null)
+          flushRun()
           await walkBlockContainer(
             childEl,
             decision.preserveWhitespace,
@@ -160,7 +176,7 @@ export async function collectTranslationUnits(options: {
     }
 
     await inspectChildren(container)
-    flushRun(currentRun[currentRun.length - 1] ?? null)
+    flushRun()
 
     // Traverse open Shadow DOM roots inside the element if present
     if (container.shadowRoot) {

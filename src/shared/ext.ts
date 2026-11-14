@@ -148,8 +148,8 @@ export async function injectTabContentScript(tabId: number): Promise<void> {
       if (!fn) return
       await callExtensionAsync<unknown>(
         root,
-        () => fn(tabId, { file }) as Promise<unknown>,
-        (cb) => fn(tabId, { file }, cb),
+        () => fn.call(root.tabs, tabId, { file }) as Promise<unknown>,
+        (cb) => fn.call(root.tabs, tabId, { file }, cb),
       )
     }
 

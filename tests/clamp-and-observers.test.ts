@@ -13,7 +13,7 @@ import {
 } from "@/content/dom/observers"
 import { RenderManager } from "@/content/dom/render"
 import type { TranslationUnit } from "@/content/dom/traversal"
-import { PageTranslatorSession } from "@/content/index"
+import { bootstrapContent, PageTranslatorSession } from "@/content/index"
 
 describe("clamp relaxation and restoration", () => {
   it("unlocks clamped ancestors cleanly and restores exact inline styles on revert", () => {
@@ -448,6 +448,104 @@ describe("render manager bilingual mount and clean revert", () => {
       observer.disconnect()
     } finally {
       vi.useRealTimers()
+    }
+  })
+
+  it("re-binds message listener and cleans prior state on content script re-injection", async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+    document.body.innerHTML = `<main><p id="reinject-p">Original copy</p></main>`
+    Reflect.set(globalThis, "__stContentBootstrapped", true)
+
+    type ListenerFn = (
+      raw: unknown,
+      sender: chrome.runtime.MessageSender,
+      sendResponse: (res?: unknown) => void,
+    ) => boolean | undefined
+
+    const createMockRuntime = (throwOnRemove: boolean) => {
+      const listeners = new Set<ListenerFn>()
+      return {
+        listeners,
+        runtime: {
+          onMessage: {
+            addListener: (fn: ListenerFn) => {
+              listeners.add(fn)
+            },
+            removeListener: (fn: ListenerFn) => {
+              if (throwOnRemove) {
+                throw new Error("Extension context invalidated")
+              }
+              listeners.delete(fn)
+            },
+          },
+          sendMessage: async (msg: { type: string }) => {
+            if (msg.type === "GET_SETTINGS") {
+              return { ...DEFAULT_SETTINGS, autoTranslateDynamic: false, mainContentOnly: false }
+            }
+            if (msg.type === "TRANSLATE_BATCH") {
+              return { ok: true, translations: ["重注后的译文"], fromCacheCount: 0 }
+            }
+            return null
+          },
+        },
+      }
+    }
+
+    const first = createMockRuntime(true)
+    let cleanup: (() => void) | undefined
+    try {
+      vi.stubGlobal("browser", { runtime: first.runtime })
+      cleanup = bootstrapContent()
+      expect(Reflect.has(globalThis, "__stContentBootstrapped")).toBe(false)
+      expect(first.listeners.size).toBe(1)
+
+      const firstListener = Array.from(first.listeners)[0]!
+      await new Promise<void>((resolve) => {
+        const keepOpen = firstListener(
+          { type: "CMD_TOGGLE_TRANSLATE" },
+          {} as chrome.runtime.MessageSender,
+          () => resolve(),
+        )
+        expect(keepOpen).toBe(true)
+      })
+      await vi.advanceTimersByTimeAsync(25)
+      expect(document.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`).length).toBeGreaterThan(0)
+
+      // Simulate extension reload/re-injection into same isolated world where previous removeListener throws
+      const second = createMockRuntime(false)
+      vi.stubGlobal("browser", { runtime: second.runtime })
+      cleanup = bootstrapContent()
+      expect(document.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)).toHaveLength(0)
+      expect(second.listeners.size).toBe(1)
+
+      // Calling bootstrapContent again on a healthy runtime cleanly swaps out the second listener
+      cleanup = bootstrapContent()
+      expect(second.listeners.size).toBe(1)
+
+      const activeListener = Array.from(second.listeners)[0]!
+      const secondSnap = await new Promise<Record<string, unknown>>((resolve) => {
+        activeListener(
+          { type: "CMD_TOGGLE_TRANSLATE" },
+          {} as chrome.runtime.MessageSender,
+          (res) => resolve(res as Record<string, unknown>),
+        )
+      })
+      expect(["translating", "translated"]).toContain(secondSnap.status)
+      await vi.advanceTimersByTimeAsync(25)
+      expect(
+        Array.from(document.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)).map(
+          (el) => el.textContent,
+        ),
+      ).toEqual(["重注后的译文"])
+    } finally {
+      cleanup?.()
+      Reflect.deleteProperty(globalThis, "__stContentBootstrapped")
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
     }
   })
 })
