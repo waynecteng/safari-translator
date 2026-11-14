@@ -26,6 +26,17 @@ export interface BatchTranslateOutput {
 
 export class CancelScopeManager {
   private readonly scopes = new Map<string, Set<AbortController>>()
+  private readonly tabScopes = new Map<number, Set<string>>()
+
+  bindTab(tabId: number | undefined, scopeKey: string): void {
+    if (tabId === undefined) return
+    let keys = this.tabScopes.get(tabId)
+    if (!keys) {
+      keys = new Set()
+      this.tabScopes.set(tabId, keys)
+    }
+    keys.add(scopeKey)
+  }
 
   register(scopeKey: string): AbortController {
     const controller = new AbortController()
@@ -47,13 +58,29 @@ export class CancelScopeManager {
 
   cancel(scopeKey: string): number {
     const set = this.scopes.get(scopeKey)
+    this.scopes.delete(scopeKey)
+    for (const [tabId, keys] of this.tabScopes) {
+      if (keys.delete(scopeKey) && keys.size === 0) {
+        this.tabScopes.delete(tabId)
+      }
+    }
     if (!set) return 0
     const count = set.size
     for (const controller of set) {
       controller.abort(new Error(`Scope ${scopeKey} cancelled`))
     }
-    this.scopes.delete(scopeKey)
     return count
+  }
+
+  cancelTab(tabId: number): number {
+    const keys = this.tabScopes.get(tabId)
+    if (!keys) return 0
+    this.tabScopes.delete(tabId)
+    let total = 0
+    for (const scopeKey of keys) {
+      total += this.cancel(scopeKey)
+    }
+    return total
   }
 }
 

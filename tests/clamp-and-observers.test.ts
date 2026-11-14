@@ -345,4 +345,75 @@ describe("render manager bilingual mount and clean revert", () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it("defers streaming text updates until stable and clears prior translation to re-translate full text", async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+
+    const batchCalls: string[][] = []
+    vi.stubGlobal("chrome", {
+      runtime: {
+        sendMessage: (
+          message: { type: string; items?: Array<{ text: string }> },
+          cb?: (res: unknown) => void,
+        ) => {
+          if (message.type === "GET_SETTINGS") {
+            cb?.({ ...DEFAULT_SETTINGS, autoTranslateDynamic: true, mainContentOnly: false })
+          } else if (message.type === "TRANSLATE_BATCH") {
+            const texts = (message.items ?? []).map((it) => it.text)
+            batchCalls.push(texts)
+            cb?.({
+              ok: true,
+              translations: texts.map((t) => `ZH:${t}`),
+              fromCacheCount: 0,
+            })
+          } else if (message.type === "CANCEL_SCOPE") {
+            cb?.({ cancelled: 0 })
+          } else {
+            cb?.({ ok: true })
+          }
+        },
+      },
+    })
+
+    try {
+      document.body.innerHTML = `<main><p id="stream">Hello</p></main>`
+      const p = document.getElementById("stream")!
+
+      const session = new PageTranslatorSession()
+      await session.toggle()
+      await vi.advanceTimersByTimeAsync(25)
+
+      expect(batchCalls).toEqual([["Hello"]])
+      expect(
+        Array.from(p.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)).map((el) => el.textContent),
+      ).toEqual(["ZH:Hello"])
+
+      // Simulate streaming tokens appending while text is still unstable
+      p.firstChild!.nodeValue = "Hello streaming"
+      await vi.advanceTimersByTimeAsync(120)
+      expect(batchCalls).toHaveLength(1)
+
+      p.firstChild!.nodeValue = "Hello streaming full response."
+      await vi.advanceTimersByTimeAsync(600)
+      // Must still hold off before STABLE_WINDOW_MS completes
+      expect(batchCalls).toHaveLength(1)
+
+      // Once quiet past STABLE_WINDOW_MS, old wrapper is cleared and full paragraph is re-translated
+      await vi.advanceTimersByTimeAsync(700)
+      expect(batchCalls).toEqual([["Hello"], ["Hello streaming full response."]])
+      expect(
+        Array.from(p.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)).map((el) => el.textContent),
+      ).toEqual(["ZH:Hello streaming full response."])
+
+      await session.revert()
+      expect(p.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
+  })
 })

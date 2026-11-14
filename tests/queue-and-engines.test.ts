@@ -2,9 +2,9 @@ import { describe, expect, it, vi } from "vitest"
 import { TranslationCache } from "@/background/cache"
 import { BatchCountMismatchError, translateWithGoogle } from "@/background/engines/google"
 import { buildEndpointUrl, translateWithOpenAI } from "@/background/engines/openai"
-import { sendTabCommand } from "@/background/index"
+import { handleMessage, sendTabCommand } from "@/background/index"
 import { ProxyFetchError } from "@/background/proxy-fetch"
-import { getBatchLimits, TranslationQueue } from "@/background/queue"
+import { CancelScopeManager, getBatchLimits, TranslationQueue } from "@/background/queue"
 import { resolveSubmissionProfile } from "@/content/index"
 import type { EngineConfig, TranslateItem } from "@/shared/schema"
 
@@ -334,6 +334,70 @@ describe("cache, dedup queue, and engine adapters", () => {
       await expect(
         sendTabCommand(99, { type: "CMD_TOGGLE_TRANSLATE" }, "favorites://"),
       ).rejects.toThrow("Receiving end does not exist")
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("binds random page scopeKeys to tabIds for tab-close cancellation and ignores child-frame badge resets", async () => {
+    const scopes = new CancelScopeManager()
+    const ctrlA = scopes.register("page-a1b2c3d4")
+    const ctrlB = scopes.register("page-other999")
+    scopes.bindTab(42, "page-a1b2c3d4")
+    scopes.bindTab(99, "page-other999")
+
+    // Closing tab 42 must abort page-a1b2c3d4 even though the scopeKey is random, without touching tab 99
+    expect(scopes.cancelTab(42)).toBe(1)
+    expect(ctrlA.signal.aborted).toBe(true)
+    expect(ctrlB.signal.aborted).toBe(false)
+    expect(scopes.cancelTab(42)).toBe(0)
+
+    // Cancelling by scopeKey also removes its tab binding
+    scopes.bindTab(100, "page-clean12")
+    const ctrlC = scopes.register("page-clean12")
+    expect(scopes.cancel("page-clean12")).toBe(1)
+    expect(ctrlC.signal.aborted).toBe(true)
+    expect(scopes.cancelTab(100)).toBe(0)
+
+    const setBadgeText = vi.fn(async () => undefined)
+    const setBadgeBackgroundColor = vi.fn(async () => undefined)
+    vi.stubGlobal("chrome", {
+      action: { setBadgeText, setBadgeBackgroundColor },
+    })
+
+    try {
+      const idleSnapshot = {
+        status: "idle" as const,
+        displayMode: "bilingual" as const,
+        mainContentOnly: true,
+        translatedCount: 0,
+        pendingCount: 0,
+        skippedReason: null,
+        lastError: null,
+        host: "example.com",
+      }
+
+      // Child iframe (frameId > 0) pagehide/idle notifications must not overwrite top-level tab badge
+      await handleMessage(
+        { type: "PAGE_STATE_NOTIFY", snapshot: idleSnapshot },
+        { tab: { id: 7 }, frameId: 2 } as chrome.runtime.MessageSender,
+      )
+      expect(setBadgeText).not.toHaveBeenCalled()
+
+      // Top-level frame (frameId === 0) updates the tab badge normally
+      await handleMessage(
+        { type: "PAGE_STATE_NOTIFY", snapshot: { ...idleSnapshot, status: "translated", translatedCount: 3 } },
+        { tab: { id: 7 }, frameId: 0 } as chrome.runtime.MessageSender,
+      )
+      expect(setBadgeText).toHaveBeenCalledWith({ tabId: 7, text: "双" })
+
+      // Child iframe cannot clear an existing translated badge either
+      setBadgeText.mockClear()
+      await handleMessage(
+        { type: "PAGE_STATE_NOTIFY", snapshot: idleSnapshot },
+        { tab: { id: 7 }, frameId: 1 } as chrome.runtime.MessageSender,
+      )
+      expect(setBadgeText).not.toHaveBeenCalled()
     } finally {
       vi.unstubAllGlobals()
     }

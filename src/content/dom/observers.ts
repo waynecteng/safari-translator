@@ -84,6 +84,28 @@ export class StableWindowTracker {
     }
     rec.translationCount += 1
   }
+
+  syncLength(container: Element, currentLength: number): void {
+    const rec = this.records.get(container)
+    if (rec) {
+      rec.lastLength = currentLength
+    }
+  }
+}
+
+/**
+ * Measures source text length inside `el` excluding injected bilingual wrappers
+ * so rendering translations does not trigger false dynamic-growth updates.
+ */
+export function measureContainerTextLength(el: Element): number {
+  const total = (el.textContent ?? "").length
+  const wrappers = el.querySelectorAll?.(`.${BILINGUAL_WRAPPER_CLASS}`)
+  if (!wrappers || wrappers.length === 0) return total
+  let wrapperLen = 0
+  for (const wrapper of Array.from(wrappers)) {
+    wrapperLen += (wrapper.textContent ?? "").length
+  }
+  return Math.max(0, total - wrapperLen)
 }
 
 function isElementArray(value: Element | readonly Element[]): value is readonly Element[] {
@@ -94,12 +116,18 @@ export class DynamicDomObserver {
   private observer: MutationObserver | null = null
   private pendingTargets = new Set<Element>()
   private deferredTimers = new Map<Element, ReturnType<typeof setTimeout>>()
+  private lastSeenLength = new Map<Element, number>()
   private flushTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(
     private readonly tracker: StableWindowTracker,
     private readonly onStableContainers: (containers: Element[]) => void,
   ) {}
+
+  recordSettledLength(container: Element, length = measureContainerTextLength(container)): void {
+    this.lastSeenLength.set(container, length)
+    this.tracker.syncLength(container, length)
+  }
 
   observe(rootOrRoots: Element | readonly Element[]): void {
     this.disconnect()
@@ -133,7 +161,7 @@ export class DynamicDomObserver {
             continue
           }
           if (added.nodeType === 1) {
-            this.pendingTargets.add(added as Element)
+            this.pendingTargets.add(targetEl.hasAttribute(TRANSLATED_ATTR) ? targetEl : (added as Element))
           } else if (targetEl) {
             this.pendingTargets.add(targetEl)
           }
@@ -171,6 +199,7 @@ export class DynamicDomObserver {
     }
     this.deferredTimers.clear()
     this.pendingTargets.clear()
+    this.lastSeenLength.clear()
   }
 
   private flushBatch(): void {
@@ -181,9 +210,18 @@ export class DynamicDomObserver {
     const now = Date.now()
 
     for (const el of candidates) {
-      const len = (el.textContent ?? "").length
+      const len = measureContainerTextLength(el)
+      const prevLen = this.lastSeenLength.get(el)
+      this.lastSeenLength.set(el, len)
       const verdict = this.tracker.recordMutation(el, len, now)
       if (verdict.permanentlySkipped) continue
+      if (
+        (prevLen !== undefined && prevLen !== len) ||
+        (prevLen === undefined && el.hasAttribute(TRANSLATED_ATTR))
+      ) {
+        this.scheduleDeferredCheck(el, STABLE_WINDOW_MS)
+        continue
+      }
       if (verdict.allowNow) {
         readyNow.push(el)
       } else {
@@ -204,10 +242,18 @@ export class DynamicDomObserver {
       this.deferredTimers.delete(el)
       if (!el.isConnected) return
       const now = Date.now()
-      const verdict = this.tracker.recordMutation(el, (el.textContent ?? "").length, now)
-      if (!verdict.permanentlySkipped && verdict.allowNow) {
+      const len = measureContainerTextLength(el)
+      const prevLen = this.lastSeenLength.get(el)
+      this.lastSeenLength.set(el, len)
+      const verdict = this.tracker.recordMutation(el, len, now)
+      if (verdict.permanentlySkipped) return
+      if (prevLen !== undefined && prevLen !== len) {
+        this.scheduleDeferredCheck(el, STABLE_WINDOW_MS)
+        return
+      }
+      if (verdict.allowNow) {
         this.onStableContainers([el])
-      } else if (!verdict.permanentlySkipped) {
+      } else {
         this.scheduleDeferredCheck(el, Math.max(100, verdict.deferUntilMs - now))
       }
     }, waitMs)

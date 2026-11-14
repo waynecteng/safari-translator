@@ -25,6 +25,7 @@ import {
 import {
   DynamicDomObserver,
   HiddenRegionObserver,
+  measureContainerTextLength,
   StableWindowTracker,
 } from "./dom/observers"
 import { hasAttachedBilingualWrapper, RenderManager } from "./dom/render"
@@ -57,12 +58,14 @@ type PreparedUnit =
       item: TranslateItem
       bilingualPayload: ExtractedUnitPayload
       swapPlan: SwapPlan
+      containerVersion?: number
     }
   | {
       mode: "bilingual"
       unit: TranslationUnit
       item: TranslateItem
       bilingualPayload: ExtractedUnitPayload
+      containerVersion?: number
     }
 
 const normalizeComparable = (value: string): string => value.replace(/\s+/g, " ").trim().toLowerCase()
@@ -150,6 +153,9 @@ export class PageTranslatorSession {
 
   private styleCache = createStyleCache()
   private claimedNodes = new WeakSet<Node>()
+  private containerNodes = new WeakMap<Element, Set<Node>>()
+  private containerLengths = new WeakMap<Element, number>()
+  private containerVersions = new WeakMap<Element, number>()
   private readonly renderManager = new RenderManager()
   private readonly stabilityTracker = new StableWindowTracker()
   private readonly hiddenObserver = new HiddenRegionObserver((revealed) => {
@@ -158,7 +164,7 @@ export class PageTranslatorSession {
   private readonly dynamicObserver = new DynamicDomObserver(
     this.stabilityTracker,
     (containers) => {
-      void this.translateSubtrees(containers)
+      void this.handleDynamicContainers(containers)
     },
   )
 
@@ -256,6 +262,9 @@ export class PageTranslatorSession {
     this.hiddenObserver.disconnect()
     this.renderManager.revertAll(this.displayMode)
     this.claimedNodes = new WeakSet<Node>()
+    this.containerNodes = new WeakMap<Element, Set<Node>>()
+    this.containerLengths = new WeakMap<Element, number>()
+    this.containerVersions = new WeakMap<Element, number>()
     this.styleCache = createStyleCache()
     this.pendingCount = 0
     this.translatedCount = 0
@@ -356,6 +365,65 @@ export class PageTranslatorSession {
     this.notifyBackgroundState()
   }
 
+  private findTrackedContainer(el: Element): Element | null {
+    let cur: Element | null = el
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (this.containerLengths.has(cur)) return cur
+      cur = cur.parentElement
+    }
+    return null
+  }
+
+  private recordClaimedContainer(container: Element, nodes: readonly Node[]): void {
+    let tracked = this.containerNodes.get(container)
+    if (!tracked) {
+      tracked = new Set<Node>()
+      this.containerNodes.set(container, tracked)
+    }
+    for (const node of nodes) {
+      this.claimedNodes.add(node)
+      tracked.add(node)
+    }
+    this.containerLengths.set(container, measureContainerTextLength(container))
+  }
+
+  private async handleDynamicContainers(containers: Element[]): Promise<void> {
+    const refreshTargets: Element[] = []
+    const seen = new Set<Element>()
+
+    for (const rawEl of containers) {
+      if (!rawEl.isConnected) continue
+      const target = this.findTrackedContainer(rawEl) ?? rawEl
+      if (seen.has(target)) continue
+      seen.add(target)
+
+      const prevLen = this.containerLengths.get(target)
+      if (prevLen !== undefined) {
+        const currentLen = measureContainerTextLength(target)
+        if (currentLen !== prevLen) {
+          const oldNodes = this.containerNodes.get(target)
+          if (oldNodes) {
+            for (const node of oldNodes) {
+              this.claimedNodes.delete(node)
+            }
+            this.containerNodes.delete(target)
+          }
+          for (const child of Array.from(target.childNodes)) {
+            this.claimedNodes.delete(child)
+          }
+          this.containerLengths.delete(target)
+          this.containerVersions.set(target, (this.containerVersions.get(target) ?? 0) + 1)
+          this.renderManager.clearContainer(target)
+        }
+      }
+      refreshTargets.push(target)
+    }
+
+    if (refreshTargets.length > 0) {
+      await this.translateSubtrees(refreshTargets)
+    }
+  }
+
   async translateSubtrees(roots: Element[], explicitToken?: number): Promise<void> {
     const token = explicitToken ?? this.runToken
     const collectionResult = await this.enqueueCollection(async () => {
@@ -401,18 +469,15 @@ export class PageTranslatorSession {
           this.displayMode === "bilingual" &&
           hasAttachedBilingualWrapper(unit.anchorNode, unit.container)
         ) {
-          for (const node of unit.nodes) {
-            this.claimedNodes.add(node)
-          }
+          this.recordClaimedContainer(unit.container, unit.nodes)
           continue
         }
 
         const bilingualPayload = extractInlineAtomPayload(unit.nodes, effectiveRules)
         if (!bilingualPayload.hasProse) continue
 
-        for (const node of unit.nodes) {
-          this.claimedNodes.add(node)
-        }
+        this.recordClaimedContainer(unit.container, unit.nodes)
+        const containerVersion = this.containerVersions.get(unit.container) ?? 0
 
         if (this.displayMode === "translation-only") {
           const swapPlan = buildSwapPlan(unit, effectiveRules)
@@ -422,6 +487,7 @@ export class PageTranslatorSession {
             unit,
             bilingualPayload,
             swapPlan,
+            containerVersion,
             item: {
               key: unit.id,
               text: swapPlan.requestText,
@@ -434,6 +500,7 @@ export class PageTranslatorSession {
             mode: "bilingual",
             unit,
             bilingualPayload,
+            containerVersion,
             item: {
               key: unit.id,
               text: bilingualPayload.requestText,
@@ -515,15 +582,26 @@ export class PageTranslatorSession {
             if (!entry) continue
             const out = translations[j]
             if (typeof out !== "string" || out.trim().length === 0) continue
+            if (
+              entry.containerVersion !== undefined &&
+              (this.containerVersions.get(entry.unit.container) ?? 0) !== entry.containerVersion
+            ) {
+              continue
+            }
 
             if (entry.mode === "swap") {
-              this.renderManager.commitSwap({
+              const swapOutcome = this.renderManager.commitSwap({
                 unit: entry.unit,
                 apply: () => applySwapPlan(entry.swapPlan, out),
                 fallbackPayload: entry.bilingualPayload,
                 translatedFallbackText: out,
                 styleCache: this.styleCache,
               })
+              if (!swapOutcome.usedFallbackBilingual) {
+                const postSwapLen = measureContainerTextLength(entry.unit.container)
+                this.containerLengths.set(entry.unit.container, postSwapLen)
+                this.dynamicObserver.recordSettledLength(entry.unit.container, postSwapLen)
+              }
             } else {
               if (isUnchangedTranslation(entry.item.text, out)) {
                 this.stabilityTracker.markTranslated(entry.unit.container)
@@ -574,6 +652,7 @@ function markBootstrappedInWorld(): boolean {
 
 function bootstrapContent(): void {
   if (typeof document === "undefined" || typeof window === "undefined") return
+  if (window !== window.top) return
   if (!markBootstrappedInWorld()) return
   const session = new PageTranslatorSession()
 

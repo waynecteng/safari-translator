@@ -121,7 +121,7 @@ async function updateTabBadge(tabId: number, snapshot: PageSessionSnapshot | nul
   }
 }
 
-async function handleMessage(
+export async function handleMessage(
   message: RuntimeMessage,
   sender: chrome.runtime.MessageSender,
 ): Promise<unknown> {
@@ -134,6 +134,7 @@ async function handleMessage(
       return { ok: true }
     }
     case "TRANSLATE_BATCH": {
+      queue.cancelScopes.bindTab(sender.tab?.id, message.scopeKey)
       try {
         const res = await queue.translateBatch({
           scopeKey: message.scopeKey,
@@ -295,7 +296,7 @@ async function handleMessage(
     }
     case "PAGE_STATE_NOTIFY": {
       const tabId = sender.tab?.id
-      if (tabId !== undefined) {
+      if (tabId !== undefined && (sender.frameId === undefined || sender.frameId === 0)) {
         await updateTabBadge(tabId, message.snapshot)
       }
       return { ok: true }
@@ -410,7 +411,7 @@ function setupLifecycle(): void {
   })
 
   root.tabs?.onRemoved?.addListener((tabId) => {
-    queue.cancelScopes.cancel(`tab-${tabId}`)
+    queue.cancelScopes.cancelTab(tabId)
   })
 }
 

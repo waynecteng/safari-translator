@@ -1,8 +1,15 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { DEFAULT_SETTINGS } from "@/shared/config"
 import { extractInlineAtomPayload, restoreInlineAtoms } from "@/content/dom/atoms"
-import { applySwapPlan, buildSwapPlan, restoreSwapPlan } from "@/content/dom/swap"
+import { BILINGUAL_WRAPPER_CLASS, createStyleCache } from "@/content/dom/filter"
+import { RenderManager } from "@/content/dom/render"
+import {
+  applySwapPlan,
+  buildSwapPlan,
+  extractFallbackBilingualInput,
+  restoreSwapPlan,
+} from "@/content/dom/swap"
 import type { TranslationUnit } from "@/content/dom/traversal"
 
 function buildUnit(html: string): { p: HTMLElement; unit: TranslationUnit } {
@@ -115,5 +122,53 @@ describe("in-place swap plan verification and revert", () => {
     expect(p.textContent).toBe(
       "Before pushing, run git status and check the WebKit release notes.",
     )
+  })
+
+  it("strips swap HTML and restores atoms cleanly when commitSwap falls back to bilingual mode", () => {
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+
+    try {
+      // Case 1: matching atom count restores inline atom elements instead of exposing <span data-st-s>
+      const { p, unit } = buildUnit("Run <code>npm test</code> to verify.")
+      document.body.innerHTML = ""
+      document.body.appendChild(p)
+      const payload = extractInlineAtomPayload(unit.nodes, DEFAULT_SETTINGS.skipRules)
+
+      const swapHtml =
+        '<span data-st-s="0">运行 </span><code translate="no" data-st-a="1">npm test</code><span data-st-s="1"> 进行验证。</span>'
+      const normalized = extractFallbackBilingualInput(swapHtml, payload)
+      expect(normalized.text).toBe("运行 {{0}} 进行验证。")
+      expect(normalized.payload.atoms).toHaveLength(1)
+
+      const manager = new RenderManager()
+      const outcome = manager.commitSwap({
+        unit,
+        apply: () => ({ ok: false, reason: "simulated slot mismatch" }),
+        fallbackPayload: payload,
+        translatedFallbackText: swapHtml,
+        styleCache: createStyleCache(),
+      })
+
+      expect(outcome.usedFallbackBilingual).toBe(true)
+      const wrapper = p.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)
+      expect(wrapper).not.toBeNull()
+      expect(wrapper?.innerHTML).not.toContain("data-st-s")
+      expect(wrapper?.innerHTML).not.toContain("<span")
+      expect(wrapper?.querySelector("code")?.textContent).toBe("npm test")
+      expect(wrapper?.textContent).toBe("运行 npm test 进行验证。")
+
+      // Case 2: corrupted/missing atom markers drop raw tags and avoid dangling {{n}} tokens
+      const broken = extractFallbackBilingualInput(
+        '<span data-st-s="0">运行测试进行验证。</span>',
+        payload,
+      )
+      expect(broken.text).toBe("运行测试进行验证。")
+      expect(broken.payload.atoms).toEqual([])
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

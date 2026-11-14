@@ -2,11 +2,21 @@ import type { DisplayMode } from "@/shared/schema"
 import { restoreInlineAtoms, type ExtractedUnitPayload } from "./atoms"
 import { ClampManager } from "./clamp"
 import { BILINGUAL_WRAPPER_CLASS, TRANSLATED_ATTR, type StyleCache } from "./filter"
-import { applySwapPlan, restoreSwapPlan, type AppliedSwap } from "./swap"
+import {
+  applySwapPlan,
+  extractFallbackBilingualInput,
+  restoreSwapPlan,
+  type AppliedSwap,
+} from "./swap"
 import type { TranslationUnit } from "./traversal"
 
 const FLOAT_WRAP_ATTR = "data-st-float-wrap"
 const LARGE_FLOAT_MIN_PX = 120
+
+interface TrackedSwap {
+  container: Element
+  applied: AppliedSwap
+}
 
 export class DOMBatcher {
   private pending: Array<() => void> = []
@@ -59,10 +69,12 @@ export function hasAttachedBilingualWrapper(anchor: ChildNode, container: Elemen
 
 export class RenderManager {
   private readonly wrappers = new Set<HTMLElement>()
-  private readonly appliedSwaps: AppliedSwap[] = []
+  private readonly appliedSwaps: TrackedSwap[] = []
   private readonly clampManager = new ClampManager()
   private readonly markedContainers = new Set<Element>()
   private committedAnchors = new WeakSet<Node>()
+  private containerAnchors = new WeakMap<Element, Set<ChildNode>>()
+  private containerWrappers = new WeakMap<Element, Set<HTMLElement>>()
   private readonly batcher = new DOMBatcher()
 
   private hasLargeSiblingFloat(container: Element, styleCache: StyleCache): boolean {
@@ -95,6 +107,12 @@ export class RenderManager {
       return false
     }
     this.committedAnchors.add(unit.anchorNode)
+    let anchors = this.containerAnchors.get(unit.container)
+    if (!anchors) {
+      anchors = new Set()
+      this.containerAnchors.set(unit.container, anchors)
+    }
+    anchors.add(unit.anchorNode)
 
     const restoreOutcome = restoreInlineAtoms(translatedText, payload)
     const clampStatus = this.clampManager.inspectAndUnlock(unit.container)
@@ -102,7 +120,7 @@ export class RenderManager {
     const floatWrap = !shouldRenderInline && this.hasLargeSiblingFloat(unit.container, styleCache)
 
     this.batcher.enqueue(() => {
-      if (!unit.container.isConnected) return
+      if (!unit.container.isConnected || !this.committedAnchors.has(unit.anchorNode)) return
       if (hasAttachedBilingualWrapper(unit.anchorNode, unit.container)) return
       const wrapper = document.createElement("span")
       wrapper.className = BILINGUAL_WRAPPER_CLASS
@@ -134,6 +152,12 @@ export class RenderManager {
       }
 
       this.wrappers.add(wrapper)
+      let containerWrappers = this.containerWrappers.get(unit.container)
+      if (!containerWrappers) {
+        containerWrappers = new Set()
+        this.containerWrappers.set(unit.container, containerWrappers)
+      }
+      containerWrappers.add(wrapper)
       unit.container.setAttribute(TRANSLATED_ATTR, "1")
       this.markedContainers.add(unit.container)
     })
@@ -149,20 +173,69 @@ export class RenderManager {
   }): { usedFallbackBilingual: boolean } {
     const res = options.apply()
     if (res.ok) {
-      this.appliedSwaps.push(res.applied)
+      this.appliedSwaps.push({ container: options.unit.container, applied: res.applied })
       options.unit.container.setAttribute(TRANSLATED_ATTR, "1")
       this.markedContainers.add(options.unit.container)
       return { usedFallbackBilingual: false }
     }
 
-    // Fall back safely to bilingual wrapper if strict slot swap verification rejects output
+    // Normalize swap HTML back into plain text / placeholders before bilingual fallback
+    const fallback = extractFallbackBilingualInput(
+      options.translatedFallbackText,
+      options.fallbackPayload,
+    )
     this.commitBilingual({
       unit: options.unit,
-      translatedText: options.translatedFallbackText,
-      payload: options.fallbackPayload,
+      translatedText: fallback.text,
+      payload: fallback.payload,
       styleCache: options.styleCache,
     })
     return { usedFallbackBilingual: true }
+  }
+
+  clearContainer(container: Element): void {
+    const trackedWrappers = this.containerWrappers.get(container)
+    if (trackedWrappers) {
+      for (const wrapper of trackedWrappers) {
+        wrapper.remove()
+        this.wrappers.delete(wrapper)
+      }
+      this.containerWrappers.delete(container)
+    }
+
+    for (const wrapper of Array.from(this.wrappers)) {
+      if (container.contains(wrapper)) {
+        wrapper.remove()
+        this.wrappers.delete(wrapper)
+      }
+    }
+
+    for (const orphanWrapper of Array.from(container.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`))) {
+      orphanWrapper.remove()
+    }
+
+    const anchors = this.containerAnchors.get(container)
+    if (anchors) {
+      for (const anchor of anchors) {
+        this.committedAnchors.delete(anchor)
+      }
+      this.containerAnchors.delete(container)
+    }
+
+    for (let i = this.appliedSwaps.length - 1; i >= 0; i -= 1) {
+      const entry = this.appliedSwaps[i]!
+      if (
+        entry.container === container ||
+        container.contains(entry.container) ||
+        entry.applied.slots.some((slot) => container.contains(slot.textNode))
+      ) {
+        restoreSwapPlan(entry.applied)
+        this.appliedSwaps.splice(i, 1)
+      }
+    }
+
+    container.removeAttribute(TRANSLATED_ATTR)
+    this.markedContainers.delete(container)
   }
 
   revertAll(_mode?: DisplayMode): void {
@@ -174,7 +247,7 @@ export class RenderManager {
     this.wrappers.clear()
 
     for (let i = this.appliedSwaps.length - 1; i >= 0; i -= 1) {
-      restoreSwapPlan(this.appliedSwaps[i]!)
+      restoreSwapPlan(this.appliedSwaps[i]!.applied)
     }
     this.appliedSwaps.length = 0
 
@@ -185,5 +258,7 @@ export class RenderManager {
     }
     this.markedContainers.clear()
     this.committedAnchors = new WeakSet<Node>()
+    this.containerAnchors = new WeakMap<Element, Set<ChildNode>>()
+    this.containerWrappers = new WeakMap<Element, Set<HTMLElement>>()
   }
 }

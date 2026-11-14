@@ -1,4 +1,5 @@
 import type { SkipRules } from "@/shared/schema"
+import type { ExtractedUnitPayload } from "./atoms"
 import { isInlineAtomElement } from "./filter"
 import type { TranslationUnit } from "./traversal"
 
@@ -195,4 +196,37 @@ function preserveLeadingTrailingSpace(source: string, translated: string): strin
   const lead = /^\s*/.exec(source)?.[0] ?? ""
   const trail = /\s*$/.exec(source)?.[0] ?? ""
   return `${lead}${translated.trim()}${trail}`
+}
+
+/**
+ * Converts swap-mode HTML (`<span data-st-s>` / `<code data-st-a>`) back into
+ * plain text with `{{n}}` placeholders before falling back to bilingual rendering.
+ */
+export function extractFallbackBilingualInput(
+  rawOutput: string,
+  payload: ExtractedUnitPayload,
+): { text: string; payload: ExtractedUnitPayload } {
+  if (typeof DOMParser === "undefined" || !/<\/?[a-z]/i.test(rawOutput)) {
+    return { text: rawOutput, payload }
+  }
+
+  const doc = new DOMParser().parseFromString(`<div>${rawOutput}</div>`, "text/html")
+  const container = doc.body.firstElementChild
+  if (!container) {
+    return { text: rawOutput, payload: { ...payload, atoms: [] } }
+  }
+
+  const atomNodes = Array.from(container.querySelectorAll("[data-st-a]"))
+  if (payload.atoms.length > 0 && atomNodes.length === payload.atoms.length) {
+    atomNodes.forEach((node, index) => {
+      node.replaceWith(doc.createTextNode(`{{${payload.baseIndex + index}}}`))
+    })
+    return { text: (container.textContent ?? "").trim(), payload }
+  }
+
+  // Strip tags and clear atoms on mismatch so raw markup or dangling {{n}} tokens never render
+  return {
+    text: (container.textContent ?? "").trim(),
+    payload: { ...payload, atoms: [] },
+  }
 }
