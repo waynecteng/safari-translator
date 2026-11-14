@@ -13,7 +13,10 @@ import {
 } from "@/content/dom/observers"
 import { RenderManager } from "@/content/dom/render"
 import type { TranslationUnit } from "@/content/dom/traversal"
+import { TranslationCache } from "@/background/cache"
+import { executeTranslateBatchResponse, TranslationQueue } from "@/background/queue"
 import { bootstrapContent, PageTranslatorSession } from "@/content/index"
+import type { RuntimeMessage } from "@/shared/schema"
 
 describe("clamp relaxation and restoration", () => {
   it("unlocks clamped ancestors cleanly and restores exact inline styles on revert", () => {
@@ -36,6 +39,57 @@ describe("clamp relaxation and restoration", () => {
     expect(card.style.getPropertyValue("max-height")).toBe("40px")
     expect(card.style.getPropertyValue("white-space")).toBe("nowrap")
     expect(card.style.getPropertyValue("overflow")).toBe("hidden")
+    expect(manager.trackedCount).toBe(0)
+  })
+
+  it("normalizes bloated single-line row line-height into vertical padding while skipping multi-block wrappers and restores on revert", () => {
+    document.body.innerHTML = `
+      <div id="outer-list" style="display: block; font-size: 14px; line-height: 40px">
+        <a id="tall-facet" href="#hm" style="display: block; font-size: 14px; line-height: 40px">Herd Manager (56)</a>
+        <p id="other-row">Another item</p>
+      </div>
+    `
+    const outerList = document.getElementById("outer-list")!
+    const tallFacet = document.getElementById("tall-facet")!
+
+    const manager = new ClampManager()
+    const res = manager.inspectAndUnlock(tallFacet)
+    expect(res.kind).toBe("unlocked")
+
+    // Multi-block parent container MUST remain untouched
+    expect(outerList.style.getPropertyValue("line-height")).toBe("40px")
+    expect(outerList.style.getPropertyValue("padding-top")).toBe("")
+
+    // Single-line tall row converts excess line-height into symmetric vertical padding
+    expect(tallFacet.style.getPropertyValue("line-height")).toBe("1.45")
+    const padTop = Number.parseFloat(tallFacet.style.getPropertyValue("padding-top"))
+    const padBottom = Number.parseFloat(tallFacet.style.getPropertyValue("padding-bottom"))
+    expect(padTop).toBeGreaterThan(8)
+    expect(padBottom).toBeGreaterThan(8)
+    expect(padTop).toBeCloseTo(padBottom, 1)
+
+    // Repeated inspection does not double-add padding
+    manager.inspectAndUnlock(tallFacet)
+    expect(Number.parseFloat(tallFacet.style.getPropertyValue("padding-top"))).toBeCloseTo(padTop, 1)
+
+    // Compact mode for multi-line stacked containers caps added padding so adjacent 2-line rows stay crisp
+    const compactFacet = document.createElement("a")
+    compactFacet.style.cssText = "display: block; font-size: 14px; line-height: 40px"
+    compactFacet.textContent = "Farm Assistant (88)"
+    outerList.appendChild(compactFacet)
+    const compactRes = manager.inspectAndUnlock(compactFacet, { compactLineHeightPadding: true })
+    expect(compactRes.kind).toBe("unlocked")
+    expect(compactFacet.style.getPropertyValue("line-height")).toBe("1.45")
+    expect(Number.parseFloat(compactFacet.style.getPropertyValue("padding-top"))).toBeLessThanOrEqual(5)
+    expect(Number.parseFloat(compactFacet.style.getPropertyValue("padding-bottom"))).toBeLessThanOrEqual(5)
+
+    // Revert restores exact original line-height and removes added padding/height overrides
+    manager.restoreAll()
+    expect(tallFacet.style.getPropertyValue("line-height")).toBe("40px")
+    expect(tallFacet.style.getPropertyValue("padding-top")).toBe("")
+    expect(tallFacet.style.getPropertyValue("padding-bottom")).toBe("")
+    expect(tallFacet.style.getPropertyValue("height")).toBe("")
+    expect(compactFacet.style.cssText).toBe("display: block; font-size: 14px; line-height: 40px;")
     expect(manager.trackedCount).toBe(0)
   })
 
@@ -126,6 +180,188 @@ describe("clamp relaxation and restoration", () => {
     const manager = new ClampManager()
     const res = manager.inspectAndUnlock(document.getElementById("nav")!)
     expect(res).toEqual({ kind: "unreleasable", reason: "fixed-ancestor:fixed" })
+  })
+
+  it("re-unlocks stylesheet-clamped summaries after revert -> re-translate under browser CSSOM shorthand coupling", async () => {
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+
+    // Simulate real browser CSSOM shorthand<->longhand coupling (overflow <-> overflow-x/overflow-y)
+    // and CSS Overflow 3 coercion (overflow-x: hidden + overflow-y: visible -> overflowY: auto),
+    // which jsdom's cssstyle leaves uncoupled.
+    function installBrowserOverflowCssom(el: HTMLElement): void {
+      const sheet = { overflowX: "hidden", overflowY: "hidden", maxHeight: "40px" }
+      const inlineState: Record<string, { value: string; priority: string }> = {}
+      const styleProxy = {
+        get cssText() {
+          return Object.entries(inlineState)
+            .map(([k, v]) => `${k}: ${v.value}${v.priority ? ` !${v.priority}` : ""}`)
+            .join("; ")
+        },
+        getPropertyValue(name: string): string {
+          if (name === "overflow") {
+            const x = inlineState["overflow-x"]
+            const y = inlineState["overflow-y"]
+            if (x && y && x.value === y.value && x.priority === y.priority) return x.value
+            return ""
+          }
+          return inlineState[name]?.value ?? ""
+        },
+        getPropertyPriority(name: string): string {
+          if (name === "overflow") {
+            const x = inlineState["overflow-x"]
+            const y = inlineState["overflow-y"]
+            if (x && y && x.value === y.value && x.priority === y.priority) return x.priority
+            return ""
+          }
+          return inlineState[name]?.priority ?? ""
+        },
+        setProperty(name: string, value: string, priority = "") {
+          if (name === "overflow") {
+            inlineState["overflow-x"] = { value, priority }
+            inlineState["overflow-y"] = { value, priority }
+            return
+          }
+          inlineState[name] = { value, priority }
+        },
+        removeProperty(name: string): string {
+          if (name === "overflow") {
+            delete inlineState["overflow-x"]
+            delete inlineState["overflow-y"]
+            return ""
+          }
+          const prev = inlineState[name]?.value ?? ""
+          delete inlineState[name]
+          return prev
+        },
+      }
+      Object.defineProperty(el, "style", { configurable: true, get: () => styleProxy })
+
+      const origGetComputedStyle = globalThis.getComputedStyle.bind(globalThis)
+      vi.stubGlobal("getComputedStyle", (target: Element) => {
+        if (target !== el) return origGetComputedStyle(target)
+        const base = origGetComputedStyle(target)
+        const rawX = inlineState["overflow-x"]?.value || sheet.overflowX
+        const rawY = inlineState["overflow-y"]?.value || sheet.overflowY
+        const effY = rawX !== "visible" && rawY === "visible" ? "auto" : rawY
+        const effX = rawY !== "visible" && rawX === "visible" ? "auto" : rawX
+        const effOverflow = effX === effY ? effX : `${effX} ${effY}`
+        const effMaxHeight = inlineState["max-height"]?.value || sheet.maxHeight
+        return new Proxy(base, {
+          get(obj, prop) {
+            if (prop === "overflow") return effOverflow
+            if (prop === "overflowX") return effX
+            if (prop === "overflowY") return effY
+            if (prop === "maxHeight") return effMaxHeight
+            if (prop === "getPropertyValue") {
+              return (name: string) => {
+                if (name === "overflow") return effOverflow
+                if (name === "overflow-x") return effX
+                if (name === "overflow-y") return effY
+                if (name === "max-height") return effMaxHeight
+                return obj.getPropertyValue(name)
+              }
+            }
+            const val = Reflect.get(obj, prop)
+            return typeof val === "function" ? val.bind(obj) : val
+          },
+        })
+      })
+
+      Object.defineProperty(el, "clientHeight", {
+        configurable: true,
+        get: () => {
+          const cs = globalThis.getComputedStyle(el)
+          return cs.maxHeight === "none" ? 120 : 40
+        },
+      })
+      Object.defineProperty(el, "scrollHeight", { configurable: true, get: () => 120 })
+    }
+
+    document.body.innerHTML = `
+      <main>
+        <h2>Farm Assistant</h2>
+        <p id="job-summary">We require a Farm Assistant who is keen to progress on our dairy farm.</p>
+      </main>
+    `
+    const summary = document.getElementById("job-summary") as HTMLElement
+    installBrowserOverflowCssom(summary)
+
+    const cache = new TranslationCache()
+    let engineCalls = 0
+    const queue = new TranslationQueue(cache, async ({ items }) => {
+      engineCalls += 1
+      return items.map((it) => `译文:${it.text}`)
+    })
+
+    const cacheHits: number[] = []
+    const session = new PageTranslatorSession({
+      sendMessage: async <T = unknown>(message: RuntimeMessage): Promise<T> => {
+        if (message.type === "GET_SETTINGS") {
+          return {
+            ...DEFAULT_SETTINGS,
+            autoTranslateDynamic: false,
+            mainContentOnly: false,
+            enableCache: true,
+          } as T
+        }
+        if (message.type === "TRANSLATE_BATCH") {
+          const res = await executeTranslateBatchResponse(queue, {
+            scopeKey: message.scopeKey,
+            host: message.host,
+            sourceLang: message.sourceLang,
+            targetLang: message.targetLang,
+            engine: message.engine,
+            enableCache: message.enableCache,
+            items: message.items,
+          })
+          if (res.ok) cacheHits.push(res.fromCacheCount)
+          return res as T
+        }
+        if (message.type === "CANCEL_SCOPE") {
+          return { cancelled: queue.cancelScopes.cancel(message.scopeKey) } as T
+        }
+        return { ok: true } as T
+      },
+    })
+
+    const waitUntilIdleOrTranslated = async (expected: string) => {
+      for (let i = 0; i < 40; i += 1) {
+        if (session.getSnapshot().status === expected) return
+        await new Promise((r) => setTimeout(r, 10))
+      }
+    }
+
+    try {
+      // Pass 1: fresh translate unlocks summary & mounts bilingual wrapper
+      await session.toggle()
+      await waitUntilIdleOrTranslated("translated")
+      expect(summary.style.getPropertyValue("max-height")).toBe("none")
+      expect(summary.clientHeight).toBe(120)
+      expect(summary.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toContain("译文:")
+      expect(engineCalls).toBe(1)
+
+      // Revert: restores exact clean inline styles (must NOT leave overflow-y: visible !important)
+      await session.toggle()
+      await waitUntilIdleOrTranslated("idle")
+      expect(summary.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)).toBeNull()
+      expect(summary.style.cssText).toBe("")
+      expect(globalThis.getComputedStyle(summary).overflowY).toBe("hidden")
+
+      // Pass 2 (cache hit): MUST unlock summary again and render bilingual wrapper
+      await session.toggle()
+      await waitUntilIdleOrTranslated("translated")
+      expect(cacheHits.some((n) => n > 0)).toBe(true)
+      expect(engineCalls).toBe(1)
+      expect(summary.style.getPropertyValue("max-height")).toBe("none")
+      expect(summary.clientHeight).toBe(120)
+      expect(summary.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toContain("译文:")
+    } finally {
+      await session.revert()
+      vi.unstubAllGlobals()
+    }
   })
 })
 

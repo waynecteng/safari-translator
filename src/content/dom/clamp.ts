@@ -1,3 +1,5 @@
+import { BLOCK_DISPLAY_VALUES, INLINE_BOX_DISPLAY_VALUES } from "./filter"
+
 export interface ClampStyleEntry {
   element: HTMLElement
   props: Array<{ name: string; value: string; priority: string }>
@@ -11,14 +13,57 @@ export type ClampInspectResult =
 const MAX_INSPECT_DEPTH = 12
 const MAX_UNLOCK_ANCESTORS = 5
 const LOCK_ATTR = "data-st-clamp-unlocked"
+const CLIP_OVERFLOW_VALUES = new Set(["hidden", "clip"])
+const OVERFLOW_LOCK_PROPS = ["overflow", "overflow-x", "overflow-y"] as const
+const BLOATED_LINE_HEIGHT_RATIO = 1.85
+const BLOATED_LINE_HEIGHT_MIN_PX = 26
+const BLOATED_LINE_HEIGHT_MAX_RATIO = 5
+const NORMALIZED_LINE_HEIGHT_FACTOR = 1.45
+const NORMALIZED_LINE_HEIGHT_VALUE = String(NORMALIZED_LINE_HEIGHT_FACTOR)
+const COMPACT_LINE_HEIGHT_PADDING_RATIO = 0.45
+const COMPACT_LINE_HEIGHT_MAX_PAD_PX = 4.5
+
+export interface ClampInspectOptions {
+  compactLineHeightPadding?: boolean
+}
+
+const UNLOCK_PROP_VALUES: Readonly<Record<string, string>> = {
+  "-webkit-line-clamp": "none",
+  "line-clamp": "none",
+  "max-lines": "none",
+  height: "auto",
+  "max-height": "none",
+  "white-space": "normal",
+  "text-overflow": "clip",
+  overflow: "visible",
+  "overflow-x": "visible",
+  "overflow-y": "visible",
+}
+
+function expandUnlockPropNames(propNames: readonly string[]): string[] {
+  const expanded: string[] = []
+  const pushUnique = (name: string): void => {
+    if (!expanded.includes(name)) expanded.push(name)
+  }
+  for (const name of propNames) {
+    if (name === "overflow" || name === "overflow-x" || name === "overflow-y") {
+      // Expand shorthand before longhands so snapshot-before-write and restore order stay lossless
+      for (const axisProp of OVERFLOW_LOCK_PROPS) {
+        pushUnique(axisProp)
+      }
+    } else {
+      pushUnique(name)
+    }
+  }
+  return expanded
+}
 
 function hasClippingOverflow(style: CSSStyleDeclaration): boolean {
-  return (
-    style.overflow === "hidden" ||
-    style.overflowY === "hidden" ||
-    style.overflow === "clip" ||
-    style.overflowY === "clip"
-  )
+  return CLIP_OVERFLOW_VALUES.has(style.overflow) || CLIP_OVERFLOW_VALUES.has(style.overflowY)
+}
+
+function hasAnyClippingOverflow(style: CSSStyleDeclaration): boolean {
+  return hasClippingOverflow(style) || CLIP_OVERFLOW_VALUES.has(style.overflowX)
 }
 
 function resolveLineHeightPx(style: CSSStyleDeclaration): number {
@@ -34,11 +79,84 @@ function isVerticallyClipped(el: HTMLElement, style: CSSStyleDeclaration, maxLin
   return el.clientHeight > 0 && el.clientHeight <= lineH * maxLinesFactor && el.scrollHeight > el.clientHeight + 2
 }
 
+function hasBlockChildElement(el: HTMLElement): boolean {
+  for (const child of Array.from(el.children)) {
+    if (BLOCK_DISPLAY_VALUES.has(globalThis.getComputedStyle(child).display)) {
+      return true
+    }
+  }
+  return false
+}
+
+function buildBloatedLineHeightUpdates(
+  el: HTMLElement,
+  style: CSSStyleDeclaration,
+  compactPadding: boolean,
+): ReadonlyArray<readonly [string, string]> | null {
+  if (!BLOCK_DISPLAY_VALUES.has(style.display) && !INLINE_BOX_DISPLAY_VALUES.has(style.display)) {
+    return null
+  }
+  if (hasBlockChildElement(el)) return null
+
+  const fontSize = Number.parseFloat(style.fontSize)
+  const lineHeightPx = Number.parseFloat(style.lineHeight)
+  if (!Number.isFinite(fontSize) || !Number.isFinite(lineHeightPx) || fontSize <= 0) {
+    return null
+  }
+  if (
+    lineHeightPx < fontSize * BLOATED_LINE_HEIGHT_RATIO ||
+    lineHeightPx < BLOATED_LINE_HEIGHT_MIN_PX ||
+    lineHeightPx > fontSize * BLOATED_LINE_HEIGHT_MAX_RATIO
+  ) {
+    return null
+  }
+
+  const existingPadTop = Number.parseFloat(style.paddingTop) || 0
+  const existingPadBottom = Number.parseFloat(style.paddingBottom) || 0
+  const rawContentHeight =
+    el.clientHeight > 0
+      ? Math.max(0, el.clientHeight - existingPadTop - existingPadBottom)
+      : Number.parseFloat(style.height)
+  if (
+    Number.isFinite(rawContentHeight) &&
+    rawContentHeight > 0 &&
+    rawContentHeight > lineHeightPx * 1.65 &&
+    !hasClippingOverflow(style)
+  ) {
+    return null
+  }
+
+  const targetLineHeight = fontSize * NORMALIZED_LINE_HEIGHT_FACTOR
+  const rawHalfExtra = Math.max(0, Math.round(((lineHeightPx - targetLineHeight) / 2) * 10) / 10)
+  if (rawHalfExtra <= 0) return null
+  const halfExtra = compactPadding
+    ? Math.min(
+        COMPACT_LINE_HEIGHT_MAX_PAD_PX,
+        Math.round(rawHalfExtra * COMPACT_LINE_HEIGHT_PADDING_RATIO * 10) / 10,
+      )
+    : rawHalfExtra
+
+  const updates: Array<[string, string]> = [
+    ["line-height", NORMALIZED_LINE_HEIGHT_VALUE],
+    ["padding-top", `${existingPadTop + halfExtra}px`],
+    ["padding-bottom", `${existingPadBottom + halfExtra}px`],
+  ]
+  if (style.height !== "" && style.height !== "auto") {
+    updates.push(["height", "auto"])
+  }
+  return updates
+}
+
 export class ClampManager {
   private readonly entries = new Map<HTMLElement, ClampStyleEntry>()
+  private readonly normalizedLineHeightEls = new Set<HTMLElement>()
 
-  inspectAndUnlock(anchor: Element): ClampInspectResult {
+  inspectAndUnlock(anchor: Element, inspectOptions: ClampInspectOptions = {}): ClampInspectResult {
     const candidates: Array<{ el: HTMLElement; props: string[]; display: string }> = []
+    const lineHeightTargets: Array<{
+      el: HTMLElement
+      updates: ReadonlyArray<readonly [string, string]>
+    }> = []
     let curr: Element | null = anchor
     let depth = 0
 
@@ -60,33 +178,49 @@ export class ClampManager {
           hasHiddenOverflow && Number.isFinite(maxH) && maxH > 0 && maxH <= lineH * 6
         const isOverflowingHeight = isVerticallyClipped(curr, style, 8)
         const isClippedNowrap =
-          style.whiteSpace === "nowrap" && (hasHiddenOverflow || style.textOverflow === "ellipsis")
+          style.whiteSpace === "nowrap" && (hasAnyClippingOverflow(style) || style.textOverflow === "ellipsis")
 
         if (isWebkitClamp || isStdClamp || isMaxLines || isTightMaxHeight || isOverflowingHeight || isClippedNowrap) {
           if (position === "fixed" || position === "sticky") {
             return { kind: "unreleasable", reason: `fixed-ancestor:${position}` }
           }
           const props: string[] = []
-          if (isWebkitClamp) props.push("-webkit-line-clamp", "overflow", "overflow-y")
-          if (isStdClamp) props.push("line-clamp", "overflow", "overflow-y")
-          if (isMaxLines) props.push("max-lines", "overflow", "overflow-y")
+          if (isWebkitClamp) props.push("-webkit-line-clamp", "overflow")
+          if (isStdClamp) props.push("line-clamp", "overflow")
+          if (isMaxLines) props.push("max-lines", "overflow")
           if (
             (isWebkitClamp || isStdClamp) &&
             (style.display === "-webkit-box" || style.display === "-webkit-inline-box")
           ) {
             props.push("display")
           }
-          if (isTightMaxHeight) props.push("max-height", "overflow", "overflow-y")
-          if (isOverflowingHeight) props.push("height", "max-height", "overflow", "overflow-y")
+          if (isTightMaxHeight) props.push("max-height", "overflow")
+          if (isOverflowingHeight) props.push("height", "max-height", "overflow")
           if (isClippedNowrap) props.push("white-space", "text-overflow", "overflow")
           candidates.push({ el: curr, props: Array.from(new Set(props)), display: style.display })
+        }
+
+        if (
+          depth <= 1 &&
+          position !== "fixed" &&
+          position !== "sticky" &&
+          !this.normalizedLineHeightEls.has(curr)
+        ) {
+          const lineHeightUpdates = buildBloatedLineHeightUpdates(
+            curr,
+            style,
+            inspectOptions.compactLineHeightPadding ?? false,
+          )
+          if (lineHeightUpdates) {
+            lineHeightTargets.push({ el: curr, updates: lineHeightUpdates })
+          }
         }
       }
       curr = curr.parentElement
       depth += 1
     }
 
-    if (candidates.length === 0) {
+    if (candidates.length === 0 && lineHeightTargets.length === 0) {
       return { kind: "none-needed" }
     }
 
@@ -94,9 +228,13 @@ export class ClampManager {
       return { kind: "unreleasable", reason: "too-many-clamped-ancestors" }
     }
 
-    const applied = candidates.map((candidate) =>
+    const applied: ClampStyleEntry[] = candidates.map((candidate) =>
       this.unlockElementProps(candidate.el, candidate.props, candidate.display),
     )
+    for (const target of lineHeightTargets) {
+      this.normalizedLineHeightEls.add(target.el)
+      applied.push(this.applyTemporaryStyles(target.el, target.updates))
+    }
 
     return { kind: "unlocked", snapshot: applied }
   }
@@ -116,11 +254,7 @@ export class ClampManager {
         const style = globalThis.getComputedStyle(curr)
         if (style.position === "fixed" || style.position === "sticky") break
         if (isVerticallyClipped(curr, style, 10)) {
-          this.unlockElementProps(
-            curr,
-            ["height", "max-height", "overflow", "overflow-y"],
-            style.display,
-          )
+          this.unlockElementProps(curr, ["height", "max-height", "overflow"], style.display)
         }
       }
       curr = curr.parentElement
@@ -133,39 +267,44 @@ export class ClampManager {
     propNames: readonly string[],
     computedDisplay: string,
   ): ClampStyleEntry {
+    const updates: Array<[string, string]> = []
+    for (const name of expandUnlockPropNames(propNames)) {
+      const unlockedValue =
+        name === "display"
+          ? computedDisplay === "-webkit-inline-box"
+            ? "inline-block"
+            : "block"
+          : UNLOCK_PROP_VALUES[name]
+      if (unlockedValue !== undefined) {
+        updates.push([name, unlockedValue])
+      }
+    }
+    return this.applyTemporaryStyles(el, updates)
+  }
+
+  private applyTemporaryStyles(
+    el: HTMLElement,
+    updates: ReadonlyArray<readonly [string, string]>,
+  ): ClampStyleEntry {
     let entry = this.entries.get(el)
     if (!entry) {
       entry = { element: el, props: [] }
       this.entries.set(el, entry)
     }
 
-    for (const name of propNames) {
+    // Snapshot all unsaved inline properties BEFORE mutating any style property:
+    // setting shorthand "overflow" immediately overwrites "overflow-x"/"overflow-y" in browser CSSOM.
+    for (const [name] of updates) {
       if (entry.props.some((saved) => saved.name === name)) continue
       entry.props.push({
         name,
         value: el.style.getPropertyValue(name),
         priority: el.style.getPropertyPriority(name),
       })
+    }
 
-      if (name === "-webkit-line-clamp" || name === "line-clamp" || name === "max-lines") {
-        el.style.setProperty(name, "none", "important")
-      } else if (name === "display") {
-        el.style.setProperty(
-          "display",
-          computedDisplay === "-webkit-inline-box" ? "inline-block" : "block",
-          "important",
-        )
-      } else if (name === "height") {
-        el.style.setProperty("height", "auto", "important")
-      } else if (name === "max-height") {
-        el.style.setProperty("max-height", "none", "important")
-      } else if (name === "white-space") {
-        el.style.setProperty("white-space", "normal", "important")
-      } else if (name === "text-overflow") {
-        el.style.setProperty("text-overflow", "clip", "important")
-      } else if (name === "overflow" || name === "overflow-y") {
-        el.style.setProperty(name, "visible", "important")
-      }
+    for (const [name, value] of updates) {
+      el.style.setProperty(name, value, "important")
     }
 
     el.setAttribute(LOCK_ATTR, "1")
@@ -184,6 +323,7 @@ export class ClampManager {
       entry.element.removeAttribute(LOCK_ATTR)
     }
     this.entries.clear()
+    this.normalizedLineHeightEls.clear()
   }
 
   get trackedCount(): number {

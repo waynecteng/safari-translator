@@ -511,4 +511,329 @@ describe("page and element filter pipeline", () => {
       "real-main",
     ])
   })
+
+  it("mounts translations inside bordered/backgrounded pills and chips while keeping prose highlights unified", async () => {
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+
+    try {
+      document.body.innerHTML = `
+        <main id="pill-root">
+          <div id="card-meta">
+            <div>Closing date for Applications:</div>
+            <a id="pill-link" href="#fa" style="display: inline-block; border: 1px solid rgb(153, 153, 153); border-radius: 9999px">Farm Assistant</a>
+            <span id="role-label">Category:</span>
+            <span id="pill-inline" style="display: inline; border: 1px solid rgb(153, 153, 153); border-radius: 9999px">Dairy Cattle</span>
+            <div id="adjacent-pills">
+              <span id="chip-a" style="display: inline-flex; background-color: rgb(34, 34, 34)">Full Time</span>
+              <span id="chip-b" style="display: inline-flex; background-color: rgb(34, 34, 34)">Canterbury</span>
+            </div>
+          </div>
+          <p id="prose-p">We require an <mark style="background-color: yellow">Farm Assistant</mark> today.</p>
+          <p id="span-p"><span>Click </span><a style="background-color: rgb(238, 238, 238)">here</a><span> to apply</span></p>
+        </main>
+      `
+
+      const rules = DEFAULT_SETTINGS.skipRules
+      const styleCache = createStyleCache()
+      const res = await collectTranslationUnits({
+        root: document.getElementById("pill-root")!,
+        rules,
+        styleCache,
+      })
+
+      const pillLink = document.getElementById("pill-link")!
+      const pillInline = document.getElementById("pill-inline")!
+      const chipA = document.getElementById("chip-a")!
+      const chipB = document.getElementById("chip-b")!
+      const cardMeta = document.getElementById("card-meta")!
+      const proseP = document.getElementById("prose-p")!
+      const spanP = document.getElementById("span-p")!
+
+      const pillLinkUnit = res.units.find((u) => u.container === pillLink)
+      const pillInlineUnit = res.units.find((u) => u.container === pillInline)
+      const chipAUnit = res.units.find((u) => u.container === chipA)
+      const chipBUnit = res.units.find((u) => u.container === chipB)
+
+      expect(pillLinkUnit?.isInlineContainer).toBe(true)
+      expect(pillInlineUnit?.isInlineContainer).toBe(true)
+      expect(chipAUnit?.nodes.map((n) => n.textContent).join("").trim()).toBe("Full Time")
+      expect(chipBUnit?.nodes.map((n) => n.textContent).join("").trim()).toBe("Canterbury")
+
+      const renderManager = new RenderManager()
+      for (const [unit, zh] of [
+        [pillLinkUnit!, "农场助手"],
+        [pillInlineUnit!, "奶牛场"],
+        [chipAUnit!, "全职"],
+        [chipBUnit!, "坎特伯雷"],
+      ] as const) {
+        renderManager.commitBilingual({
+          unit,
+          translatedText: zh,
+          payload: extractInlineAtomPayload(unit.nodes, rules),
+          styleCache,
+        })
+      }
+
+      // Translations live INSIDE each bordered/backgrounded box, never as external siblings after them
+      expect(pillLink.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe("农场助手")
+      expect(
+        pillLink.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.getAttribute("data-st-inline"),
+      ).toBe("true")
+      expect(pillInline.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe("奶牛场")
+      expect(chipA.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe("全职")
+      expect(chipB.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe("坎特伯雷")
+      expect(pillLink.nextElementSibling?.classList.contains(BILINGUAL_WRAPPER_CLASS)).toBe(false)
+      expect(cardMeta.children.length).toBe(5)
+
+      // Highlighted inline prose stays unified in its enclosing <p> instead of splitting
+      expect(res.units.filter((u) => u.container === proseP)).toHaveLength(1)
+      expect(res.units.filter((u) => u.container === spanP)).toHaveLength(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("isolates offset/inline-box headers, keeps translations out of colored count spans, avoids duplicating trailing counts, and stacks unboxed block facet links", async () => {
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+
+    try {
+      document.body.innerHTML = `
+        <main id="jobs-page">
+          <section id="search-shell" style="position: relative; font-size: 14px; color: rgb(204, 204, 204)">
+            <aside id="facets-sidebar" style="position: absolute; left: 0; top: 0; width: 200px">
+              <a id="facet-block-1" href="#fa" style="display: block; font-size: 14px; line-height: 40px; color: rgb(224, 224, 224)">
+                Farm Assistant
+                <span id="count-1" class="count" style="color: rgb(116, 184, 118)">(88)</span>
+              </a>
+              <a id="facet-block-2" href="#am" style="display: block; font-size: 14px; line-height: 40px; color: rgb(224, 224, 224)"><span>Assistant Manager (2IC)</span> <span id="count-2" class="count" style="color: rgb(116, 184, 118)">(34)</span>
+              </a>
+              <a id="facet-inline-box" href="#hm" style="display: inline-block; font-size: 14px; line-height: 40px; color: rgb(224, 224, 224)">Herd Manager <span id="count-3" class="count" style="color: rgb(116, 184, 118)">(56)</span></a>
+              <a id="facet-more" href="#more" style="color: rgb(116, 184, 118)">More</a>
+              <div id="role-facet-group">
+                <a id="facet-toggle-aria" href="#role" aria-expanded="true" style="display: block; font-size: 15px; line-height: 28px">
+                  <span class="caret" aria-hidden="true"></span>
+                  Refine by Role
+                </a>
+                <ul>
+                  <li id="facet-li" style="line-height: 40px; color: rgb(224, 224, 224)">
+                    <a id="facet-li-link" href="#cm">Contract Milker <span id="count-4" class="count" style="color: rgb(116, 184, 118)">(33)</span>
+                    </a>
+                  </li>
+                </ul>
+              </div>
+              <div id="region-facet-group">
+                <a id="facet-toggle-solo" href="#region" style="display: block; font-size: 15px; line-height: 28px">Refine by Region</a>
+                <ul>
+                  <li>
+                    <a id="facet-region-item" href="#wk" style="display: block; font-size: 14px; line-height: 40px">
+                      Waikato Region
+                      <span id="count-5" class="count" style="color: rgb(116, 184, 118)">(62)</span>
+                    </a>
+                  </li>
+                </ul>
+              </div>
+              <div id="flat-facet-group">
+                <a id="facet-toggle-heading-font" href="#city" style="display: block; font-size: 16px">Refine by City/Town</a>
+                <a id="facet-flat-item" href="#ash" style="display: block; font-size: 14px">
+                  Ashburton
+                  <span id="count-6" class="count" style="color: rgb(116, 184, 118)">(9)</span>
+                </a>
+              </div>
+              <div id="solo-row-list">
+                <div class="facet-row">
+                  <a id="facet-solo-row" href="#sr" style="display: block; font-size: 14px">
+                    Southland Region
+                    <span id="count-7" class="count" style="color: rgb(116, 184, 118)">(31)</span>
+                  </a>
+                </div>
+                <div class="facet-row">
+                  <a id="facet-solo-uncountered" href="#so" style="display: block; font-size: 14px">Account Settings</a>
+                </div>
+              </div>
+            </aside>
+            <span id="jobs-total-shifted" style="display: inline; margin-left: 260px; font-size: 20px; font-weight: 700; color: rgb(255, 255, 255)">293 jobs found</span>
+            <div id="header-wrap" style="font-size: 14px; color: rgb(204, 204, 204)">
+              <span id="jobs-total-inline-box" style="display: inline-block; font-size: 20px; font-weight: 700; color: rgb(255, 255, 255)">293 jobs found</span>
+            </div>
+            <div id="cards">
+              <p id="prose-year">Founded in <span id="yr">2020</span>.</p>
+              <p id="prose-after-link">See <a href="#docs">Docs <span>(2)</span></a> for details.</p>
+              <a id="win-link" href="#win" style="display: block">Windows <span>11</span></a>
+            </div>
+          </section>
+        </main>
+      `
+
+      const rules = DEFAULT_SETTINGS.skipRules
+      const styleCache = createStyleCache()
+      const res = await collectTranslationUnits({
+        root: document.getElementById("jobs-page")!,
+        rules,
+        styleCache,
+      })
+
+      const searchShell = document.getElementById("search-shell")!
+      const headerWrap = document.getElementById("header-wrap")!
+      const totalShifted = document.getElementById("jobs-total-shifted")!
+      const totalInlineBox = document.getElementById("jobs-total-inline-box")!
+      const facetBlock1 = document.getElementById("facet-block-1")!
+      const facetBlock2 = document.getElementById("facet-block-2")!
+      const facetInlineBox = document.getElementById("facet-inline-box")!
+      const facetLi = document.getElementById("facet-li")!
+      const facetLiLink = document.getElementById("facet-li-link")!
+      const toggleAria = document.getElementById("facet-toggle-aria")!
+      const toggleSolo = document.getElementById("facet-toggle-solo")!
+      const toggleHeadingFont = document.getElementById("facet-toggle-heading-font")!
+      const facetRegionItem = document.getElementById("facet-region-item")!
+      const facetFlatItem = document.getElementById("facet-flat-item")!
+      const facetSoloRow = document.getElementById("facet-solo-row")!
+      const facetSoloUncountered = document.getElementById("facet-solo-uncountered")!
+      const count1 = document.getElementById("count-1")!
+      const count2 = document.getElementById("count-2")!
+      const count3 = document.getElementById("count-3")!
+      const count4 = document.getElementById("count-4")!
+      const count5 = document.getElementById("count-5")!
+      const count6 = document.getElementById("count-6")!
+      const count7 = document.getElementById("count-7")!
+      const proseYear = document.getElementById("prose-year")!
+      const proseAfterLink = document.getElementById("prose-after-link")!
+      const winLink = document.getElementById("win-link")!
+
+      const unitText = (u: TranslationUnit) => u.nodes.map((n) => n.textContent ?? "").join("").trim()
+
+      // Bug 1: Total job headers keep their own styled containers instead of leaking into outer layout wrappers
+      expect(res.units.filter((u) => u.container === searchShell)).toHaveLength(0)
+      expect(res.units.filter((u) => u.container === headerWrap)).toHaveLength(0)
+      const totalShiftedUnit = res.units.find((u) => u.container === totalShifted)
+      const totalInlineBoxUnit = res.units.find((u) => u.container === totalInlineBox)
+      expect(totalShiftedUnit).toBeDefined()
+      expect(totalInlineBoxUnit).toBeDefined()
+      expect(unitText(totalShiftedUnit!)).toBe("293 jobs found")
+
+      // Bug 3: Trailing bracketed pure-numeric count badges are excluded, while alphanumeric (2IC) and prose/version numbers remain intact
+      const facet1Unit = res.units.find((u) => u.container === facetBlock1)
+      const facet2Unit = res.units.find((u) => u.container === facetBlock2)
+      const facetInlineUnit = res.units.find((u) => u.container === facetInlineBox)
+      const facetLiUnit = res.units.find((u) => u.container === facetLi)
+      const toggleAriaUnit = res.units.find((u) => u.container === toggleAria)
+      const toggleSoloUnit = res.units.find((u) => u.container === toggleSolo)
+      const toggleHeadingFontUnit = res.units.find((u) => u.container === toggleHeadingFont)
+      const facetRegionUnit = res.units.find((u) => u.container === facetRegionItem)
+      const facetFlatUnit = res.units.find((u) => u.container === facetFlatItem)
+      const facetSoloRowUnit = res.units.find((u) => u.container === facetSoloRow)
+      const facetSoloUncounteredUnit = res.units.find((u) => u.container === facetSoloUncountered)
+      expect(unitText(facet1Unit!)).toBe("Farm Assistant")
+      expect(unitText(facet2Unit!)).toBe("Assistant Manager (2IC)")
+      expect(unitText(facetInlineUnit!)).toBe("Herd Manager")
+      expect(unitText(facetLiUnit!)).toBe("Contract Milker")
+      expect(unitText(toggleAriaUnit!)).toBe("Refine by Role")
+      expect(unitText(toggleSoloUnit!)).toBe("Refine by Region")
+      expect(unitText(toggleHeadingFontUnit!)).toBe("Refine by City/Town")
+      expect(unitText(facetRegionUnit!)).toBe("Waikato Region")
+      expect(unitText(facetFlatUnit!)).toBe("Ashburton")
+      expect(unitText(facetSoloRowUnit!)).toBe("Southland Region")
+      expect(unitText(res.units.find((u) => u.container === proseYear)!)).toBe("Founded in 2020.")
+      expect(unitText(res.units.find((u) => u.container === proseAfterLink)!)).toBe(
+        "See Docs (2) for details.",
+      )
+      expect(unitText(res.units.find((u) => u.container === winLink)!)).toBe("Windows 11")
+
+      // Bug 4 + compact headers: sidebar facet links stack below Line 1 (even with trailing whitespace after counts),
+      // repeated row wrappers stack, and compact section toggles stay inline
+      expect(facet1Unit?.isInlineContainer).toBe(false)
+      expect(facet2Unit?.isInlineContainer).toBe(false)
+      expect(facetRegionUnit?.isInlineContainer).toBe(false)
+      expect(facetFlatUnit?.isInlineContainer).toBe(false)
+      expect(facetSoloRowUnit?.isInlineContainer).toBe(false)
+      expect(facetSoloUncounteredUnit?.isInlineContainer).toBe(false)
+      expect(facetInlineUnit?.isInlineContainer).toBe(true)
+      expect(toggleAriaUnit?.isInlineContainer).toBe(true)
+      expect(toggleSoloUnit?.isInlineContainer).toBe(true)
+      expect(toggleHeadingFontUnit?.isInlineContainer).toBe(true)
+
+      const renderManager = new RenderManager()
+      const translations = new Map<TranslationUnit, string>([
+        [totalShiftedUnit!, "找到 293 个职位"],
+        [totalInlineBoxUnit!, "找到 293 个职位"],
+        [facet1Unit!, "农场助理"],
+        [facet2Unit!, "助理经理 (2IC)"],
+        [facetInlineUnit!, "牧群管理员"],
+        [facetLiUnit!, "合同挤奶工"],
+        [toggleAriaUnit!, "按角色筛选"],
+        [toggleSoloUnit!, "按地区筛选"],
+        [toggleHeadingFontUnit!, "按城市/城镇筛选"],
+        [facetRegionUnit!, "怀卡托地区"],
+        [facetFlatUnit!, "阿什伯顿"],
+        [facetSoloRowUnit!, "南地地区"],
+      ])
+      for (const [unit, zh] of translations) {
+        renderManager.commitBilingual({
+          unit,
+          translatedText: zh,
+          payload: extractInlineAtomPayload(unit.nodes, rules),
+          styleCache,
+        })
+      }
+
+      // Bug 1 check in rendered DOM
+      expect(totalShifted.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe("找到 293 个职位")
+      expect(totalInlineBox.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe(
+        "找到 293 个职位",
+      )
+      expect(searchShell.querySelector(`:scope > .${BILINGUAL_WRAPPER_CLASS}`)).toBeNull()
+
+      // Bug 2 + 3 + 4 + trailing whitespace check in rendered DOM
+      expect(count1.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)).toBeNull()
+      expect(count2.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)).toBeNull()
+      expect(count3.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)).toBeNull()
+      expect(count4.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)).toBeNull()
+      expect(count5.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)).toBeNull()
+      expect(count6.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)).toBeNull()
+      expect(count7.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)).toBeNull()
+
+      const facet1Wrapper = facetBlock1.querySelector(`:scope > .${BILINGUAL_WRAPPER_CLASS}`)
+      const facet2Wrapper = facetBlock2.querySelector(`:scope > .${BILINGUAL_WRAPPER_CLASS}`)
+      const facetRegionWrapper = facetRegionItem.querySelector(`:scope > .${BILINGUAL_WRAPPER_CLASS}`)
+      const facetFlatWrapper = facetFlatItem.querySelector(`:scope > .${BILINGUAL_WRAPPER_CLASS}`)
+      const facetSoloWrapper = facetSoloRow.querySelector(`:scope > .${BILINGUAL_WRAPPER_CLASS}`)
+      expect(facet1Wrapper?.textContent).toBe("农场助理")
+      expect(facet1Wrapper?.getAttribute("data-st-inline")).toBeNull()
+      // Stacked block translation sits AFTER (88)/(34)/(62)/(9)/(31) even when HTML has trailing whitespace
+      expect(count1.nextElementSibling).toBe(facet1Wrapper)
+      expect(count2.nextElementSibling).toBe(facet2Wrapper)
+      expect(count5.nextElementSibling).toBe(facetRegionWrapper)
+      expect(count6.nextElementSibling).toBe(facetFlatWrapper)
+      expect(count7.nextElementSibling).toBe(facetSoloWrapper)
+      expect(facet1BlockPadding(facetBlock1)).toBeLessThanOrEqual(5)
+
+      const toggleAriaWrapper = toggleAria.querySelector(`:scope > .${BILINGUAL_WRAPPER_CLASS}`)
+      const toggleSoloWrapper = toggleSolo.querySelector(`:scope > .${BILINGUAL_WRAPPER_CLASS}`)
+      const toggleFontWrapper = toggleHeadingFont.querySelector(`:scope > .${BILINGUAL_WRAPPER_CLASS}`)
+      expect(toggleAriaWrapper?.getAttribute("data-st-inline")).toBe("true")
+      expect(toggleSoloWrapper?.getAttribute("data-st-inline")).toBe("true")
+      expect(toggleFontWrapper?.getAttribute("data-st-inline")).toBe("true")
+
+      const facetInlineWrapper = facetInlineBox.querySelector(`:scope > .${BILINGUAL_WRAPPER_CLASS}`)
+      expect(facetInlineWrapper?.textContent).toBe("牧群管理员")
+      expect(facetInlineWrapper?.getAttribute("data-st-inline")).toBe("true")
+      // Inline translation sits cleanly BEFORE green (56) badge: "Herd Manager 牧群管理员 (56)"
+      expect(facetInlineWrapper?.nextElementSibling).toBe(count3)
+
+      const facetLiWrapper = facetLi.querySelector(`:scope > .${BILINGUAL_WRAPPER_CLASS}`)
+      expect(facetLiWrapper?.textContent).toBe("合同挤奶工")
+      expect(facetLiLink.nextElementSibling).toBe(facetLiWrapper)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })
+
+function facet1BlockPadding(el: HTMLElement): number {
+  return Number.parseFloat(el.style.getPropertyValue("padding-top")) || 0
+}

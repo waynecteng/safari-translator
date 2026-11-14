@@ -115,7 +115,9 @@ export class RenderManager {
     anchors.add(unit.anchorNode)
 
     const restoreOutcome = restoreInlineAtoms(translatedText, payload)
-    const clampStatus = this.clampManager.inspectAndUnlock(unit.container)
+    const clampStatus = this.clampManager.inspectAndUnlock(unit.container, {
+      compactLineHeightPadding: !unit.isInlineContainer,
+    })
     const shouldRenderInline = unit.isInlineContainer || clampStatus.kind === "unreleasable"
     const floatWrap = !shouldRenderInline && this.hasLargeSiblingFloat(unit.container, styleCache)
 
@@ -150,7 +152,7 @@ export class RenderManager {
       } else {
         unit.container.appendChild(wrapper)
       }
-      if (!shouldRenderInline) {
+      if (clampStatus.kind !== "unreleasable") {
         this.clampManager.unlockOverflowAfterRender(wrapper.parentElement ?? unit.container)
       }
 

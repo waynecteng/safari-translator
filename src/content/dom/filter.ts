@@ -38,7 +38,7 @@ const HARD_SKIP_TAGS = new Set([
   "TIME-AGO",
 ])
 
-const BLOCK_DISPLAY_VALUES = new Set([
+export const BLOCK_DISPLAY_VALUES = new Set([
   "block",
   "flow-root",
   "list-item",
@@ -54,9 +54,26 @@ const BLOCK_DISPLAY_VALUES = new Set([
   "table-row-group",
 ])
 
+export const INLINE_BOX_DISPLAY_VALUES = new Set([
+  "inline-block",
+  "inline-flex",
+  "inline-grid",
+  "-webkit-inline-box",
+])
+
 const PRESERVE_WHITESPACE_VALUES = new Set(["pre", "pre-wrap", "pre-line", "break-spaces"])
 
+const INTERACTIVE_INLINE_TAGS = new Set(["A", "BUTTON", "LABEL", "SUMMARY"])
+const COMPACT_TRIGGER_MAX_CHARS = 28
+const HEADING_OR_TOGGLE_ANCESTOR_SELECTOR = "h1, h2, h3, h4, h5, h6, [role='heading'], summary"
+const DISCLOSURE_ATTRS = ["aria-expanded", "aria-controls", "data-toggle", "data-bs-toggle"] as const
+const TRAILING_PAREN_COUNT_RE = /\(\s*\d[\d,.+\s]*\)$/
 const LETTER_RE = /\p{L}/u
+const BRACKETED_COUNTER_RE = /^[([【{]\s*\d[\d,.+\s]*[)\]】}]$/
+const PURE_INTEGER_BADGE_RE = /^\d[\d,.+]*$/
+const HORIZONTAL_DISPLACEMENT_PX = 12
+const FONT_SCALE_UPPER_RATIO = 1.15
+const FONT_SCALE_LOWER_RATIO = 0.85
 const PURE_METRIC_RE =
   /^[+\-−]?\d+(?:[.,:/\s]\d+)*(?:\s*(?:%|px|em|rem|ms|s|m|h|d|kb|mb|gb|tb|k|m|b|x))?$/i
 const HANDLE_OR_HANDLE_TIME_RE = /^@[A-Za-z0-9_.-]+(?:\s*[·•|]\s*\S+)?$/
@@ -75,6 +92,13 @@ export type ElementFilterDecision =
       kind: "allow"
       style: CSSStyleDeclaration
       isBlock: boolean
+      isInlineBox: boolean
+      isVisualBox: boolean
+      hasBorder: boolean
+      isHorizontalFlex: boolean
+      isHeading: boolean
+      isInteractiveTag: boolean
+      hasLayoutDisplacement: boolean
       preserveWhitespace: boolean
       preferInlineWrapper: boolean
     }
@@ -188,6 +212,184 @@ export function findHiddenAncestor(el: Element, styleCache: StyleCache): Element
   return null
 }
 
+function hasSideBorder(width: string, borderStyle: string): boolean {
+  if (!borderStyle || borderStyle === "none" || borderStyle === "hidden") return false
+  const px = Number.parseFloat(width)
+  return Number.isFinite(px) && px > 0
+}
+
+function isTransparentColor(color: string): boolean {
+  const clean = color.trim().toLowerCase()
+  return (
+    clean === "" ||
+    clean === "transparent" ||
+    clean === "rgba(0, 0, 0, 0)" ||
+    /^rgba?\([^)]*\/\s*0(?:\.0+)?\)$/.test(clean)
+  )
+}
+
+function hasBorderChrome(style: CSSStyleDeclaration): boolean {
+  return (
+    hasSideBorder(style.borderTopWidth, style.borderTopStyle) ||
+    hasSideBorder(style.borderRightWidth, style.borderRightStyle) ||
+    hasSideBorder(style.borderBottomWidth, style.borderBottomStyle) ||
+    hasSideBorder(style.borderLeftWidth, style.borderLeftStyle)
+  )
+}
+
+/**
+ * Returns true when an element draws a visible box (border, fill, image, or shadow),
+ * used to keep pill/chip translations inside the box instead of mounting after it.
+ */
+export function hasVisibleBoxChrome(style: CSSStyleDeclaration): boolean {
+  if (hasBorderChrome(style)) return true
+  if (!isTransparentColor(style.backgroundColor)) return true
+  if (style.backgroundImage && style.backgroundImage !== "none") return true
+  if (style.boxShadow && style.boxShadow !== "none") return true
+  return false
+}
+
+export function hasTextLetters(text: string): boolean {
+  return LETTER_RE.test(text)
+}
+
+function hasNonZeroOffset(raw: string): boolean {
+  const trimmed = raw.trim().toLowerCase()
+  if (trimmed === "" || trimmed === "auto" || trimmed === "none") return false
+  const parsed = Number.parseFloat(trimmed)
+  return Number.isFinite(parsed) && parsed !== 0
+}
+
+function hasSignificantHorizontalSpacing(raw: string): boolean {
+  const trimmed = raw.trim().toLowerCase()
+  if (trimmed === "" || trimmed === "auto" || trimmed === "none") return false
+  const parsed = Number.parseFloat(trimmed)
+  if (!Number.isFinite(parsed)) return false
+  if (trimmed.endsWith("%")) return Math.abs(parsed) >= 5
+  const px = trimmed.endsWith("rem") || trimmed.endsWith("em") ? parsed * 16 : parsed
+  return Math.abs(px) >= HORIZONTAL_DISPLACEMENT_PX
+}
+
+function hasStandaloneInlineDisplacement(style: CSSStyleDeclaration): boolean {
+  if (
+    style.position !== "" &&
+    style.position !== "static" &&
+    (hasNonZeroOffset(style.top) ||
+      hasNonZeroOffset(style.right) ||
+      hasNonZeroOffset(style.bottom) ||
+      hasNonZeroOffset(style.left))
+  ) {
+    return true
+  }
+  if (style.transform && style.transform !== "none") return true
+  return (
+    hasSignificantHorizontalSpacing(style.marginLeft) ||
+    hasSignificantHorizontalSpacing(style.marginRight) ||
+    hasSignificantHorizontalSpacing(style.paddingLeft) ||
+    hasSignificantHorizontalSpacing(style.paddingRight)
+  )
+}
+
+/**
+ * Returns true when an inline child shifts font scale significantly relative to its parent container,
+ * indicating a standalone heading or metric label rather than an inline phrase fragment.
+ */
+export function hasSignificantFontScale(
+  childStyle: CSSStyleDeclaration,
+  parentStyle: CSSStyleDeclaration,
+): boolean {
+  const childSize = Number.parseFloat(childStyle.fontSize)
+  const parentSize = Number.parseFloat(parentStyle.fontSize)
+  if (!Number.isFinite(childSize) || !Number.isFinite(parentSize) || childSize <= 0 || parentSize <= 0) {
+    return false
+  }
+  const ratio = childSize / parentSize
+  return ratio >= FONT_SCALE_UPPER_RATIO || ratio <= FONT_SCALE_LOWER_RATIO
+}
+
+/**
+ * Detects trailing pure-numeric facet counters/badges like `(88)` or styled `<span>88</span>`
+ * while keeping alphanumeric codes `(2IC)` and unstyled sentence numbers (`Windows 11`) intact.
+ */
+export function isStandaloneNumericBadge(
+  el: Element,
+  childStyle: CSSStyleDeclaration,
+  parentStyle: CSSStyleDeclaration,
+): boolean {
+  const trimmed = (el.textContent ?? "").trim()
+  if (trimmed.length === 0 || LETTER_RE.test(trimmed)) return false
+  if (BRACKETED_COUNTER_RE.test(trimmed)) return true
+  if (!PURE_INTEGER_BADGE_RE.test(trimmed)) return false
+  return (
+    hasVisibleBoxChrome(childStyle) ||
+    (childStyle.color !== "" && parentStyle.color !== "" && childStyle.color !== parentStyle.color)
+  )
+}
+
+function hasRepeatedRowWrapperSiblings(el: Element): boolean {
+  const parent = el.parentElement
+  const grandParent = parent?.parentElement
+  if (!parent || !grandParent || parent.children.length !== 1) return false
+  let matchingWrappers = 0
+  for (const uncle of Array.from(grandParent.children)) {
+    if (
+      uncle.tagName === parent.tagName &&
+      uncle.children.length === 1 &&
+      uncle.children[0]?.tagName === el.tagName
+    ) {
+      matchingWrappers += 1
+      if (matchingWrappers >= 2) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Returns true for short uncounted unboxed block triggers/section toggles (e.g. accordion headings)
+ * so they stay inline while unboxed facet rows, list items, and counted links stack below.
+ */
+function isCompactInlineBlockTrigger(
+  el: Element,
+  style: CSSStyleDeclaration,
+  styleCache: StyleCache,
+): boolean {
+  if (el.closest("li, nav") !== null) return false
+  const normalizedText = (el.textContent ?? "").replace(/\s+/g, " ").trim()
+  if (normalizedText.length === 0 || normalizedText.length > COMPACT_TRIGGER_MAX_CHARS) {
+    return false
+  }
+  if (TRAILING_PAREN_COUNT_RE.test(normalizedText)) return false
+  for (const child of Array.from(el.children)) {
+    if (isStandaloneNumericBadge(child, styleCache.get(child), style)) return false
+  }
+  if (
+    el.closest(HEADING_OR_TOGGLE_ANCESTOR_SELECTOR) !== null ||
+    DISCLOSURE_ATTRS.some((attr) => el.hasAttribute(attr))
+  ) {
+    return true
+  }
+  const parent = el.parentElement
+  if (!parent) return false
+  const sameTagSiblings = Array.from(parent.children).filter((child) => child.tagName === el.tagName)
+  if (sameTagSiblings.length <= 1) {
+    return !hasRepeatedRowWrapperSiblings(el)
+  }
+  const selfFontSize = Number.parseFloat(style.fontSize) || 0
+  const selfFontWeight =
+    Number.parseFloat(style.fontWeight) || (style.fontWeight === "bold" ? 700 : 400)
+  return sameTagSiblings.some((sib) => {
+    if (sib === el) return false
+    const sibStyle = styleCache.get(sib)
+    const sibSize = Number.parseFloat(sibStyle.fontSize) || 0
+    const sibWeight =
+      Number.parseFloat(sibStyle.fontWeight) || (sibStyle.fontWeight === "bold" ? 700 : 400)
+    return (
+      (selfFontSize > 0 && sibSize > 0 && selfFontSize >= sibSize + 1) ||
+      (selfFontWeight >= 600 && selfFontWeight >= sibWeight + 100)
+    )
+  })
+}
+
 export function isElementHidden(el: Element, styleCache: StyleCache): boolean {
   return isStyleHidden(styleCache.get(el)) || findHiddenAncestor(el, styleCache) !== null
 }
@@ -257,18 +459,43 @@ export function evaluateElement(
 
   const display = style.display
   const isBlock = BLOCK_DISPLAY_VALUES.has(display) || tag === "LI" || tag === "DT" || tag === "DD"
+  const isInlineBox = INLINE_BOX_DISPLAY_VALUES.has(display)
+  const hasBorder = hasBorderChrome(style)
+  const isVisualBox = hasBorder || hasVisibleBoxChrome(style)
   const preserveWhitespace = PRESERVE_WHITESPACE_VALUES.has(style.whiteSpace)
-  const isHorizontalFlex =
-    (display === "flex" || display === "inline-flex") &&
-    !style.flexDirection.startsWith("column")
+  const isColumnFlex = style.flexDirection.startsWith("column")
+  const isHorizontalFlex = (display === "flex" || display === "inline-flex") && !isColumnFlex
+  const isVerticalInlineFlex = display === "inline-flex" && isColumnFlex
+  const isHeading = HEADING_TAG_RE.test(tag)
+  const isInteractiveTag = INTERACTIVE_INLINE_TAGS.has(tag)
+  const hasLayoutDisplacement = !isBlock && hasStandaloneInlineDisplacement(style)
+  // Full-width unboxed block links/labels in sidebars stack cleanly below rather than cramming inline,
+  // while concise section-header toggles stay inline.
+  const isUnboxedFullBlockLink =
+    display === "block" &&
+    !isVisualBox &&
+    (tag === "A" || tag === "LABEL") &&
+    !isCompactInlineBlockTrigger(el, style, styleCache)
   const preferInlineWrapper =
     isHorizontalFlex ||
-    tag === "A" ||
-    tag === "BUTTON" ||
-    tag === "LABEL" ||
-    tag === "SUMMARY"
+    display === "inline" ||
+    (isInlineBox && !isVerticalInlineFlex) ||
+    (isInteractiveTag && !isUnboxedFullBlockLink)
 
-  return { kind: "allow", style, isBlock, preserveWhitespace, preferInlineWrapper }
+  return {
+    kind: "allow",
+    style,
+    isBlock,
+    isInlineBox,
+    isVisualBox,
+    hasBorder,
+    isHorizontalFlex,
+    isHeading,
+    isInteractiveTag,
+    hasLayoutDisplacement,
+    preserveWhitespace,
+    preferInlineWrapper,
+  }
 }
 
 /**
