@@ -445,4 +445,70 @@ describe("page and element filter pipeline", () => {
     expect(wrapper?.textContent).toBe("关于")
     expect(wrapper?.getAttribute("data-st-inline")).toBe("true")
   })
+
+  it("never collapses multi-article job/feed listings to the first article and treats -webkit-box as block", async () => {
+    document.body.innerHTML = `
+      <header id="site-top-nav">Site Global Navigation Bar</header>
+      <div class="job-board-layout">
+        <aside id="facets">
+          <h2>Refine by Region</h2>
+          <ul><li>Waikato Region (62)</li></ul>
+        </aside>
+        <section id="job-results">
+          <article id="card-1">
+            <h2>Farm Assistant</h2>
+            <p class="snippet" style="display: -webkit-box; -webkit-line-clamp: 2">We require a Farm Assistant for our dairy farm.</p>
+          </article>
+          <article id="card-2">
+            <h2>Milk Harvester</h2>
+            <p class="snippet" style="display: -webkit-box; -webkit-line-clamp: 2">We are seeking a reliable milk harvester to join our team.</p>
+          </article>
+          <article id="card-3">
+            <h2>System 4 - Contract Milking</h2>
+          </article>
+        </section>
+      </div>
+    `
+
+    const rootsNoMain = selectContentRoots(document, true, "jobs.nzfarmsource.co.nz")
+    expect(rootsNoMain.map((el) => el.tagName)).toEqual(["BODY"])
+
+    const rules = resolveEffectiveSkipRules("jobs.nzfarmsource.co.nz", DEFAULT_SETTINGS.skipRules)
+    const res = await collectTranslationUnits({
+      root: rootsNoMain[0]!,
+      rules,
+      styleCache: createStyleCache(),
+    })
+    const texts = res.units.map((u) => u.nodes.map((n) => n.textContent ?? "").join("").trim())
+    expect(texts).not.toContain("Site Global Navigation Bar")
+    expect(texts).toContain("Refine by Region")
+    expect(texts).toContain("Farm Assistant")
+    expect(texts).toContain("Milk Harvester")
+    expect(texts).toContain("System 4 - Contract Milking")
+
+    const snippet1 = document.querySelector("#card-1 .snippet")!
+    expect(evaluateElement(snippet1, rules, createStyleCache())).toMatchObject({
+      kind: "allow",
+      isBlock: true,
+    })
+
+    // When a hidden responsive <article> precedes one visible long <article>, ignore the hidden one
+    document.body.innerHTML = `
+      <article id="hidden-mobile" style="display: none">${"Hidden duplicate article copy. ".repeat(10)}</article>
+      <article id="desktop-article">${"Visible long article body content for translation. ".repeat(6)}</article>
+    `
+    expect(selectContentRoots(document, true, "example.com").map((el) => el.id)).toEqual([
+      "desktop-article",
+    ])
+
+    // When multiple <article> cards sit alongside or outside <main>, prefer visible <main> over article[0]
+    document.body.innerHTML = `
+      <article id="featured">${"Featured summary card outside main. ".repeat(4)}</article>
+      <main id="real-main">${"Main content region holding all primary cards and listings. ".repeat(4)}</main>
+      <article id="card-two">Second card text</article>
+    `
+    expect(selectContentRoots(document, true, "example.com").map((el) => el.id)).toEqual([
+      "real-main",
+    ])
+  })
 })

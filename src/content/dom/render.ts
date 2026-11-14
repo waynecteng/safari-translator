@@ -150,6 +150,9 @@ export class RenderManager {
       } else {
         unit.container.appendChild(wrapper)
       }
+      if (!shouldRenderInline) {
+        this.clampManager.unlockOverflowAfterRender(wrapper.parentElement ?? unit.container)
+      }
 
       this.wrappers.add(wrapper)
       let containerWrappers = this.containerWrappers.get(unit.container)

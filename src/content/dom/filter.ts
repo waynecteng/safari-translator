@@ -44,6 +44,7 @@ const BLOCK_DISPLAY_VALUES = new Set([
   "list-item",
   "flex",
   "grid",
+  "-webkit-box",
   "table",
   "table-row",
   "table-cell",
@@ -316,22 +317,30 @@ export function buildStructuralSkipSet(root: Element): WeakSet<Element> {
 
 const HEADING_TAG_RE = /^H[1-6]$/
 
-function selectPrimaryContentRoot(doc: Document, mainContentOnly: boolean): Element | null {
+function selectPrimaryContentRoot(
+  doc: Document,
+  mainContentOnly: boolean,
+  styleCache: StyleCache,
+): Element | null {
   const body = doc.body
   if (!body) return null
   if (!mainContentOnly) return body
 
-  const articles = doc.querySelectorAll("article")
-  if (articles.length === 1) {
-    const onlyArticle = articles[0]
+  const visibleArticles = Array.from(doc.querySelectorAll("article")).filter(
+    (el) => !isElementHidden(el, styleCache),
+  )
+  if (visibleArticles.length === 1) {
+    const onlyArticle = visibleArticles[0]
     if (onlyArticle && (onlyArticle.textContent ?? "").trim().length >= 160) {
       return onlyArticle
     }
   }
 
-  const direct = doc.querySelector("article, main, [role='main']")
-  if (direct && (direct.textContent ?? "").trim().length >= 80) {
-    return direct
+  for (const candidate of Array.from(doc.querySelectorAll("main, [role='main']"))) {
+    if (isElementHidden(candidate, styleCache)) continue
+    if ((candidate.textContent ?? "").trim().length >= 80) {
+      return candidate
+    }
   }
   return body
 }
@@ -345,8 +354,9 @@ export function selectContentRoots(
   doc: Document,
   mainContentOnly: boolean,
   hostname = "",
+  styleCache = createStyleCache(),
 ): Element[] {
-  const primary = selectPrimaryContentRoot(doc, mainContentOnly)
+  const primary = selectPrimaryContentRoot(doc, mainContentOnly, styleCache)
   if (!primary) return []
   if (!mainContentOnly) return [primary]
 
@@ -378,6 +388,10 @@ export function selectContentRoots(
   return roots
 }
 
-export function selectContentRoot(doc: Document, mainContentOnly: boolean): Element | null {
-  return selectPrimaryContentRoot(doc, mainContentOnly)
+export function selectContentRoot(
+  doc: Document,
+  mainContentOnly: boolean,
+  styleCache = createStyleCache(),
+): Element | null {
+  return selectPrimaryContentRoot(doc, mainContentOnly, styleCache)
 }

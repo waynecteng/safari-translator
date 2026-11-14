@@ -39,6 +39,84 @@ describe("clamp relaxation and restoration", () => {
     expect(manager.trackedCount).toBe(0)
   })
 
+  it("unlocks fixed height, overflow:clip, line-clamp, and -webkit-box containers on overflow after render", () => {
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+
+    try {
+      document.body.innerHTML = `
+        <div id="clip-box" style="height: 44px; overflow: clip">
+          <p id="clip-para">We require a Farm Assistant who is keen to progress.</p>
+        </div>
+        <div id="webkit-clamp-box" style="display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; line-clamp: 2">
+          We are seeking a reliable milk harvester.
+        </div>
+      `
+      const clipBox = document.getElementById("clip-box")!
+      const clipPara = document.getElementById("clip-para")!
+      const webkitBox = document.getElementById("webkit-clamp-box")!
+
+      // Simulate CSS fixed height clipping: fits source lines (44px === 44px) until bilingual wrapper appends
+      Object.defineProperty(clipBox, "clientHeight", { configurable: true, get: () => 44 })
+      Object.defineProperty(clipBox, "scrollHeight", {
+        configurable: true,
+        get: () => (clipBox.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`) ? 96 : 44),
+      })
+
+      const renderManager = new RenderManager()
+      const styles = createStyleCache()
+      const unit1: TranslationUnit = {
+        id: "u-clip",
+        container: clipPara,
+        nodes: [clipPara.firstChild as Text],
+        isInlineContainer: false,
+        preserveLineBreaks: false,
+        anchorNode: clipPara.firstChild as Text,
+      }
+      renderManager.commitBilingual({
+        unit: unit1,
+        translatedText: "我们需要一名有上进心的农场助手。",
+        payload: extractInlineAtomPayload(unit1.nodes, DEFAULT_SETTINGS.skipRules),
+        styleCache: styles,
+      })
+
+      expect(clipBox.style.getPropertyValue("height")).toBe("auto")
+      expect(clipBox.style.getPropertyValue("overflow")).toBe("visible")
+      expect(clipPara.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe(
+        "我们需要一名有上进心的农场助手。",
+      )
+
+      const unit2: TranslationUnit = {
+        id: "u-wk",
+        container: webkitBox,
+        nodes: [webkitBox.firstChild as Text],
+        isInlineContainer: false,
+        preserveLineBreaks: false,
+        anchorNode: webkitBox.firstChild as Text,
+      }
+      renderManager.commitBilingual({
+        unit: unit2,
+        translatedText: "我们正在寻找一名可靠的挤奶工。",
+        payload: extractInlineAtomPayload(unit2.nodes, DEFAULT_SETTINGS.skipRules),
+        styleCache: styles,
+      })
+
+      expect(webkitBox.style.getPropertyValue("-webkit-line-clamp")).toBe("none")
+      expect(webkitBox.style.getPropertyValue("display")).toBe("block")
+      expect(webkitBox.style.getPropertyValue("overflow")).toBe("visible")
+
+      renderManager.revertAll("bilingual")
+      expect(clipBox.style.getPropertyValue("height")).toBe("44px")
+      expect(clipBox.style.getPropertyValue("overflow")).toBe("clip")
+      expect(webkitBox.style.getPropertyValue("display")).toBe("-webkit-box")
+      expect(webkitBox.style.getPropertyValue("-webkit-line-clamp")).toBe("2")
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it("refuses unlocking fixed chrome bars and returns unreleasable", () => {
     document.body.innerHTML = `
       <header style="position: fixed; overflow: hidden; white-space: nowrap">
@@ -545,6 +623,70 @@ describe("render manager bilingual mount and clean revert", () => {
       cleanup?.()
       Reflect.deleteProperty(globalThis, "__stContentBootstrapped")
       vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("recovers transient batch failures via retry and single-item fallback instead of silently dropping blocks", async () => {
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+
+    const submittedBatches: string[][] = []
+    let failedMultiOnce = false
+
+    vi.stubGlobal("chrome", {
+      runtime: {
+        sendMessage: async (message: { type: string; items?: Array<{ text: string }> }) => {
+          if (message.type === "GET_SETTINGS") {
+            return { ...DEFAULT_SETTINGS, autoTranslateDynamic: false, mainContentOnly: false }
+          }
+          if (message.type === "TRANSLATE_BATCH") {
+            const texts = (message.items ?? []).map((it) => it.text)
+            submittedBatches.push(texts)
+            // First batch with >=2 items hits a transient failure twice so single-item fallback must salvage healthy items
+            if (texts.length > 1 && texts.some((t) => t.includes("Second")) && !failedMultiOnce) {
+              return { ok: false, error: "HTTP 429 Too Many Requests", aborted: false }
+            }
+            if (texts.length === 1 && texts[0]?.includes("Second")) {
+              failedMultiOnce = true
+            }
+            return {
+              ok: true,
+              translations: texts.map((t) => `ZH:${t}`),
+              fromCacheCount: 0,
+            }
+          }
+          if (message.type === "CANCEL_SCOPE") {
+            return { cancelled: 0 }
+          }
+          return { ok: true }
+        },
+      },
+    })
+
+    try {
+      document.body.innerHTML = `
+        <main>
+          <p id="p1">First paragraph</p>
+          <p id="p2">Second paragraph</p>
+          <p id="p3">Third paragraph</p>
+          <p id="p4">Fourth paragraph</p>
+        </main>
+      `
+      const session = new PageTranslatorSession()
+      await session.toggle()
+      await new Promise((resolve) => setTimeout(resolve, 350))
+
+      const snap = session.getSnapshot()
+      expect(snap.status).toBe("translated")
+      expect(snap.lastError).toBeNull()
+      expect(document.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)).toHaveLength(4)
+      expect(submittedBatches.some((b) => b.length === 1 && b[0] === "Second paragraph")).toBe(true)
+
+      await session.revert()
+    } finally {
       vi.unstubAllGlobals()
     }
   })

@@ -339,6 +339,7 @@ export class PageTranslatorSession {
       document,
       this.mainContentOnly,
       globalThis.location?.hostname ?? "",
+      this.styleCache,
     )
     if (roots.length === 0) {
       this.skippedReason = "empty-document"
@@ -563,20 +564,106 @@ export class PageTranslatorSession {
     this.notifyBackgroundState()
     let nextBatchIndex = 0
     let consecutiveErrors = 0
+    let stickyPartialError: string | null = null
+
+    const isFatalError = (message: string): boolean =>
+      /HTTP 401|HTTP 403|HTTP 404|Network error:/i.test(message)
 
     const recordFailure = (message: string): void => {
+      stickyPartialError = message
       this.lastError = message
       consecutiveErrors += 1
       this.notifyBackgroundState()
       const maxConsecutive = profile.maxConcurrentBatches === 1 ? 1 : 2
-      const isFatal = /HTTP 401|HTTP 403|HTTP 404|Network error:/i.test(message)
-      if (isFatal || consecutiveErrors >= maxConsecutive) {
+      if (isFatalError(message) || consecutiveErrors >= maxConsecutive) {
         this.abortedByError = true
         this.pendingCount = 0
         void this.transport
           .sendMessage({ type: "CANCEL_SCOPE", scopeKey: this.scopeKey })
           .catch(() => undefined)
       }
+    }
+
+    type BatchOutcome =
+      | { ok: true; translations: string[]; partialError: string | null }
+      | { ok: false; aborted: boolean; error: string }
+
+    const sendBatchRequest = async (items: TranslateItem[]): Promise<BatchOutcome> => {
+      try {
+        const rawRes = await this.transport.sendMessage<unknown>({
+          type: "TRANSLATE_BATCH",
+          scopeKey: this.scopeKey,
+          host: globalThis.location.hostname,
+          sourceLang: settings.sourceLang,
+          targetLang: settings.targetLang,
+          engine,
+          enableCache: settings.enableCache,
+          items,
+        })
+        if (token !== this.runToken || this.abortedByError) {
+          return { ok: false, aborted: true, error: "" }
+        }
+        const parsed = TranslateBatchResponseSchema.safeParse(rawRes)
+        if (!parsed.success) {
+          return { ok: false, aborted: false, error: "Malformed translation response from background" }
+        }
+        if (!parsed.data.ok) {
+          return { ok: false, aborted: parsed.data.aborted, error: parsed.data.error }
+        }
+        return { ok: true, translations: parsed.data.translations, partialError: null }
+      } catch (err) {
+        return {
+          ok: false,
+          aborted: false,
+          error: err instanceof Error ? err.message : String(err),
+        }
+      }
+    }
+
+    const executeBatchWithRecovery = async (batch: PreparedUnit[]): Promise<BatchOutcome> => {
+      const items = batch.map((b) => b.item)
+      let res = await sendBatchRequest(items)
+      if (res.ok || res.aborted || token !== this.runToken || this.abortedByError || isFatalError(res.error)) {
+        return res
+      }
+
+      // Transient 429/5xx/timeout: brief backoff retry once before splitting
+      await new Promise((resolve) => setTimeout(resolve, 120))
+      if (token !== this.runToken || this.abortedByError) {
+        return { ok: false, aborted: true, error: "" }
+      }
+      res = await sendBatchRequest(items)
+      if (res.ok || res.aborted || batch.length <= 1 || isFatalError(res.error)) {
+        return res
+      }
+
+      // Isolate failing items inside multi-item batches so neighboring paragraphs still translate
+      const recovered = new Array<string>(batch.length).fill("")
+      let recoveredCount = 0
+      let singleError: string | null = null
+
+      for (let k = 0; k < batch.length; k += 1) {
+        if (token !== this.runToken || this.abortedByError) {
+          return { ok: false, aborted: true, error: "" }
+        }
+        const singleRes = await sendBatchRequest([batch[k]!.item])
+        if (singleRes.ok) {
+          recovered[k] = singleRes.translations[0] ?? ""
+          recoveredCount += 1
+        } else {
+          if (singleRes.aborted) {
+            return { ok: false, aborted: true, error: "" }
+          }
+          singleError = singleRes.error
+          if (isFatalError(singleRes.error)) {
+            return singleRes
+          }
+        }
+      }
+
+      return recoveredCount > 0
+        ? { ok: true, translations: recovered, partialError: singleError }
+        : res
     }
 
     const runWorker = async (): Promise<void> => {
@@ -587,34 +674,23 @@ export class PageTranslatorSession {
         if (!batch) break
 
         try {
-          const rawRes = await this.transport.sendMessage<unknown>({
-            type: "TRANSLATE_BATCH",
-            scopeKey: this.scopeKey,
-            host: globalThis.location.hostname,
-            sourceLang: settings.sourceLang,
-            targetLang: settings.targetLang,
-            engine,
-            enableCache: settings.enableCache,
-            items: batch.map((b) => b.item),
-          })
-
+          const outcome = await executeBatchWithRecovery(batch)
           if (token !== this.runToken || this.abortedByError) break
 
-          const parsed = TranslateBatchResponseSchema.safeParse(rawRes)
-          if (!parsed.success) {
-            recordFailure("Malformed translation response from background")
-            continue
-          }
-          if (!parsed.data.ok) {
-            if (!parsed.data.aborted) {
-              recordFailure(parsed.data.error)
+          if (!outcome.ok) {
+            if (!outcome.aborted) {
+              recordFailure(outcome.error)
             }
             continue
           }
 
           consecutiveErrors = 0
-          this.lastError = null
-          const translations = parsed.data.translations
+          if (outcome.partialError) {
+            stickyPartialError = outcome.partialError
+          }
+          this.lastError = stickyPartialError
+
+          const translations = outcome.translations
           for (let j = 0; j < batch.length; j += 1) {
             const entry = batch[j]
             if (!entry) continue
