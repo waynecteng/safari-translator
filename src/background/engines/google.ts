@@ -62,30 +62,14 @@ interface PreservedLine {
   content: string
 }
 
-function splitPreservedLines(input: string, isHtml: boolean): PreservedLine[] {
-  const rawLines = isHtml ? splitHtmlLines(input) : input.split(LINE_SPLIT_RE)
+function splitPreservedLines(input: string): PreservedLine[] {
+  const rawLines = input.split(LINE_SPLIT_RE)
   return rawLines.map((line) => {
     const indent = LINE_INDENT_RE.exec(line)?.[0] ?? ""
     const rest = line.slice(indent.length)
     const bullet = LINE_BULLET_RE.exec(rest)?.[0] ?? ""
     return { prefix: indent + bullet, content: rest }
   })
-}
-
-function splitHtmlLines(html: string): string[] {
-  const lines = [""]
-  const parts = html.split(HTML_TAG_SPLIT_RE)
-  for (let i = 0; i < parts.length; i += 1) {
-    const part = parts[i] ?? ""
-    if (i % 2 === 1) {
-      lines[lines.length - 1] += part
-    } else {
-      const [first = "", ...rest] = part.split(LINE_SPLIT_RE)
-      lines[lines.length - 1] += first
-      lines.push(...rest)
-    }
-  }
-  return lines
 }
 
 function protectPunctuationRuns(htmlText: string): { text: string; runs: string[] } {
@@ -115,10 +99,10 @@ function prepareGoogleItem(item: TranslateItem): {
   runs: string[]
 } {
   const isHtml = item.format === "html"
-  if (item.preserveLineBreaks) {
-    const preservedLines = splitPreservedLines(item.text, isHtml)
+  if (item.preserveLineBreaks && !isHtml) {
+    const preservedLines = splitPreservedLines(item.text)
     const joined = preservedLines
-      .map((line) => (isHtml ? line.content : escapeHtmlText(line.content)))
+      .map((line) => escapeHtmlText(line.content))
       .join(LINE_BREAK_MARKER_PAIR)
     const protectedRuns = protectPunctuationRuns(joined)
     return { encodedText: protectedRuns.text, preservedLines, runs: protectedRuns.runs }

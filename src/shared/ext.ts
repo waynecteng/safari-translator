@@ -21,25 +21,28 @@ function getExtensionRoot(): BrowserLike {
   return g.browser ?? g.chrome ?? {}
 }
 
-export async function storageGet(key: string): Promise<unknown> {
-  const root = getExtensionRoot()
-  const area = root.storage?.local
-  if (!area) return undefined
+function isPromiseBrowserRoot(root: BrowserLike): boolean {
+  const g = globalThis as { browser?: BrowserLike }
+  return Boolean(g.browser && root === g.browser)
+}
 
-  return new Promise<unknown>((resolve, reject) => {
+async function callExtensionAsync<T>(
+  root: BrowserLike,
+  callPromise: () => Promise<T>,
+  callWithCallback: (cb: (result: T) => void) => Promise<T> | void,
+): Promise<T> {
+  if (isPromiseBrowserRoot(root)) {
+    return callPromise()
+  }
+  return new Promise<T>((resolve, reject) => {
     try {
-      const maybePromise = (
-        area.get as (keys: string, cb?: (items: Record<string, unknown>) => void) => Promise<Record<string, unknown>> | void
-      )(key, (items) => {
+      const maybePromise = callWithCallback((result) => {
         const err = root.runtime?.lastError
         if (err) reject(new Error(err.message))
-        else resolve(items?.[key])
+        else resolve(result)
       })
       if (maybePromise && typeof (maybePromise as Promise<unknown>).then === "function") {
-        void (maybePromise as Promise<Record<string, unknown>>).then(
-          (items) => resolve(items?.[key]),
-          reject,
-        )
+        void maybePromise.then(resolve, reject)
       }
     } catch (err) {
       reject(err)
@@ -47,27 +50,38 @@ export async function storageGet(key: string): Promise<unknown> {
   })
 }
 
+export async function storageGet(key: string): Promise<unknown> {
+  const root = getExtensionRoot()
+  const area = root.storage?.local
+  if (!area) return undefined
+
+  const items = await callExtensionAsync<Record<string, unknown>>(
+    root,
+    () => (area.get as (keys: string) => Promise<Record<string, unknown>>)(key),
+    (cb) =>
+      (
+        area.get as (
+          keys: string,
+          cb: (items: Record<string, unknown>) => void,
+        ) => Promise<Record<string, unknown>> | void
+      )(key, cb),
+  )
+  return items?.[key]
+}
+
 export async function storageSet(key: string, value: unknown): Promise<void> {
   const root = getExtensionRoot()
   const area = root.storage?.local
   if (!area) return
 
-  return new Promise<void>((resolve, reject) => {
-    try {
-      const maybePromise = (
-        area.set as (items: Record<string, unknown>, cb?: () => void) => Promise<void> | void
-      )({ [key]: value }, () => {
-        const err = root.runtime?.lastError
-        if (err) reject(new Error(err.message))
-        else resolve()
-      })
-      if (maybePromise && typeof (maybePromise as Promise<unknown>).then === "function") {
-        void (maybePromise as Promise<void>).then(resolve, reject)
-      }
-    } catch (err) {
-      reject(err)
-    }
-  })
+  await callExtensionAsync<void>(
+    root,
+    () => (area.set as (items: Record<string, unknown>) => Promise<void>)({ [key]: value }),
+    (cb) =>
+      (
+        area.set as (items: Record<string, unknown>, cb: () => void) => Promise<void> | void
+      )({ [key]: value }, cb),
+  )
 }
 
 export async function sendRuntimeMessage<T = unknown>(message: RuntimeMessage): Promise<T> {
@@ -76,22 +90,17 @@ export async function sendRuntimeMessage<T = unknown>(message: RuntimeMessage): 
     throw new Error("Extension runtime messaging is unavailable")
   }
 
-  return new Promise<T>((resolve, reject) => {
-    try {
-      const maybePromise = (
-        root.runtime!.sendMessage as (msg: RuntimeMessage, cb?: (res: T) => void) => Promise<T> | void
-      )(message, (response) => {
-        const err = root.runtime?.lastError
-        if (err) reject(new Error(err.message))
-        else resolve(response)
-      })
-      if (maybePromise && typeof (maybePromise as Promise<unknown>).then === "function") {
-        void (maybePromise as Promise<T>).then(resolve, reject)
-      }
-    } catch (err) {
-      reject(err)
-    }
-  })
+  return callExtensionAsync<T>(
+    root,
+    () => (root.runtime!.sendMessage as (msg: RuntimeMessage) => Promise<T>)(message),
+    (cb) =>
+      (
+        root.runtime!.sendMessage as (
+          msg: RuntimeMessage,
+          cb: (res: T) => void,
+        ) => Promise<T> | void
+      )(message, cb),
+  )
 }
 
 export async function sendTabMessage<T = unknown>(tabId: number, message: RuntimeMessage): Promise<T> {
@@ -100,35 +109,33 @@ export async function sendTabMessage<T = unknown>(tabId: number, message: Runtim
     throw new Error("Extension tabs messaging is unavailable")
   }
 
-  return new Promise<T>((resolve, reject) => {
-    try {
-      const maybePromise = (
+  return callExtensionAsync<T>(
+    root,
+    () =>
+      (
         root.tabs!.sendMessage as (
           id: number,
           msg: RuntimeMessage,
-          optionsOrCb?: unknown,
-          cb?: (res: T) => void,
+          options: { frameId: number },
+        ) => Promise<T>
+      )(tabId, message, { frameId: 0 }),
+    (cb) =>
+      (
+        root.tabs!.sendMessage as (
+          id: number,
+          msg: RuntimeMessage,
+          options: { frameId: number },
+          cb: (res: T) => void,
         ) => Promise<T> | void
-      )(tabId, message, { frameId: 0 }, (response) => {
-        const err = root.runtime?.lastError
-        if (err) reject(new Error(err.message))
-        else resolve(response)
-      })
-      if (maybePromise && typeof (maybePromise as Promise<unknown>).then === "function") {
-        void (maybePromise as Promise<T>).then(resolve, reject)
-      }
-    } catch (err) {
-      reject(err)
-    }
-  })
+      )(tabId, message, { frameId: 0 }, cb),
+  )
 }
 
 export async function injectTabContentScript(tabId: number): Promise<void> {
-  const g = globalThis as { browser?: BrowserLike; chrome?: BrowserLike }
   const root = getExtensionRoot()
 
   if (root.tabs?.executeScript) {
-    const runMv2 = (
+    const runMv2 = async (
       fn:
         | ((
             id: number,
@@ -138,28 +145,12 @@ export async function injectTabContentScript(tabId: number): Promise<void> {
         | undefined,
       file: string,
     ): Promise<void> => {
-      if (!fn) return Promise.resolve()
-      return new Promise<void>((resolve, reject) => {
-        try {
-          if (g.browser && root === g.browser) {
-            const maybePromise = fn(tabId, { file })
-            if (maybePromise && typeof (maybePromise as Promise<unknown>).then === "function") {
-              void (maybePromise as Promise<unknown>).then(() => resolve(), reject)
-              return
-            }
-          }
-          const maybePromise = fn(tabId, { file }, () => {
-            const err = root.runtime?.lastError
-            if (err) reject(new Error(err.message))
-            else resolve()
-          })
-          if (maybePromise && typeof (maybePromise as Promise<unknown>).then === "function") {
-            void (maybePromise as Promise<unknown>).then(() => resolve(), reject)
-          }
-        } catch (err) {
-          reject(err)
-        }
-      })
+      if (!fn) return
+      await callExtensionAsync<unknown>(
+        root,
+        () => fn(tabId, { file }) as Promise<unknown>,
+        (cb) => fn(tabId, { file }, cb),
+      )
     }
 
     try {
@@ -202,25 +193,42 @@ export async function queryActiveTab(): Promise<chrome.tabs.Tab | undefined> {
   const root = getExtensionRoot()
   if (!root.tabs?.query) return undefined
 
-  return new Promise<chrome.tabs.Tab | undefined>((resolve, reject) => {
-    try {
-      const maybePromise = (
+  const tabs = await callExtensionAsync<chrome.tabs.Tab[]>(
+    root,
+    () =>
+      (root.tabs!.query as (q: chrome.tabs.QueryInfo) => Promise<chrome.tabs.Tab[]>)({
+        active: true,
+        currentWindow: true,
+      }),
+    (cb) =>
+      (
         root.tabs!.query as (
           q: chrome.tabs.QueryInfo,
-          cb?: (tabs: chrome.tabs.Tab[]) => void,
+          cb: (tabs: chrome.tabs.Tab[]) => void,
         ) => Promise<chrome.tabs.Tab[]> | void
-      )({ active: true, currentWindow: true }, (tabs) => {
-        const err = root.runtime?.lastError
-        if (err) reject(new Error(err.message))
-        else resolve(tabs?.[0])
-      })
-      if (maybePromise && typeof (maybePromise as Promise<unknown>).then === "function") {
-        void (maybePromise as Promise<chrome.tabs.Tab[]>).then((tabs) => resolve(tabs?.[0]), reject)
-      }
-    } catch (err) {
-      reject(err)
-    }
-  })
+      )({ active: true, currentWindow: true }, cb),
+  )
+  return tabs?.[0]
+}
+
+export function addStorageChangeListener(
+  key: string,
+  onChange: (newValue: unknown) => void,
+): () => void {
+  const root = getExtensionRoot()
+  const onChanged = root.storage?.onChanged
+  if (!onChanged) return () => {}
+
+  const listener = (
+    changes: Record<string, chrome.storage.StorageChange>,
+    areaName: string,
+  ): void => {
+    if (areaName !== "local" || !(key in changes)) return
+    onChange(changes[key]?.newValue)
+  }
+
+  onChanged.addListener(listener)
+  return () => onChanged.removeListener(listener)
 }
 
 export async function setBadgeTextForTab(tabId: number, text: string): Promise<void> {

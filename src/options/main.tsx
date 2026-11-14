@@ -1,9 +1,37 @@
 import "../shared/ui.css"
 import { render } from "preact"
-import { useEffect, useState } from "preact/hooks"
-import { DEFAULT_SETTINGS, parseStoredSettings, resolveActiveEngineConfig } from "@/shared/config"
-import { sendRuntimeMessage } from "@/shared/ext"
+import { useEffect, useRef, useState } from "preact/hooks"
+import {
+  DEFAULT_SETTINGS,
+  parseStoredSettings,
+  resolveActiveEngineConfig,
+  STORAGE_SETTINGS_KEY,
+} from "@/shared/config"
+import { addStorageChangeListener, sendRuntimeMessage } from "@/shared/ext"
 import { CacheStatsResponseSchema, type AppSettings, type CacheStatsResponse } from "@/shared/schema"
+
+function mergeSettingsUpdates(
+  base: AppSettings,
+  local: AppSettings,
+  dirtyKeys: ReadonlySet<keyof AppSettings>,
+): AppSettings {
+  return {
+    version: dirtyKeys.has("version") ? local.version : base.version,
+    activeEngine: dirtyKeys.has("activeEngine") ? local.activeEngine : base.activeEngine,
+    displayMode: dirtyKeys.has("displayMode") ? local.displayMode : base.displayMode,
+    sourceLang: dirtyKeys.has("sourceLang") ? local.sourceLang : base.sourceLang,
+    targetLang: dirtyKeys.has("targetLang") ? local.targetLang : base.targetLang,
+    autoTranslateDynamic: dirtyKeys.has("autoTranslateDynamic")
+      ? local.autoTranslateDynamic
+      : base.autoTranslateDynamic,
+    mainContentOnly: dirtyKeys.has("mainContentOnly")
+      ? local.mainContentOnly
+      : base.mainContentOnly,
+    enableCache: dirtyKeys.has("enableCache") ? local.enableCache : base.enableCache,
+    openai: dirtyKeys.has("openai") ? local.openai : base.openai,
+    skipRules: dirtyKeys.has("skipRules") ? local.skipRules : base.skipRules,
+  }
+}
 
 const cardStyle = {
   background: "var(--surface)",
@@ -31,9 +59,19 @@ function OptionsApp() {
   const [saveNotice, setSaveNotice] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<string | null>(null)
   const [testing, setTesting] = useState(false)
+  const dirtyKeysRef = useRef<Set<keyof AppSettings>>(new Set())
+
+  function updateField<K extends keyof AppSettings>(key: K, value: AppSettings[K]): void {
+    dirtyKeysRef.current.add(key)
+    setSettings((prev) => ({ ...prev, [key]: value }))
+  }
 
   useEffect(() => {
     void loadAll()
+    return addStorageChangeListener(STORAGE_SETTINGS_KEY, (nextRaw) => {
+      const incoming = parseStoredSettings(nextRaw)
+      setSettings((prev) => mergeSettingsUpdates(incoming, prev, dirtyKeysRef.current))
+    })
   }, [])
 
   async function loadAll(): Promise<void> {
@@ -41,13 +79,19 @@ function OptionsApp() {
       sendRuntimeMessage<unknown>({ type: "GET_SETTINGS" }),
       sendRuntimeMessage<unknown>({ type: "UI_GET_CACHE_STATS" }),
     ])
+    dirtyKeysRef.current.clear()
     setSettings(parseStoredSettings(rawSettings))
     const parsedStats = CacheStatsResponseSchema.safeParse(rawStats)
     if (parsedStats.success) setCacheStats(parsedStats.data)
   }
 
   async function handleSave(): Promise<void> {
-    await sendRuntimeMessage({ type: "SAVE_SETTINGS", settings })
+    const latestRaw = await sendRuntimeMessage<unknown>({ type: "GET_SETTINGS" })
+    const latest = parseStoredSettings(latestRaw)
+    const merged = mergeSettingsUpdates(latest, settings, dirtyKeysRef.current)
+    await sendRuntimeMessage({ type: "SAVE_SETTINGS", settings: merged })
+    dirtyKeysRef.current.clear()
+    setSettings(merged)
     setSaveNotice("设置已保存")
     setTimeout(() => setSaveNotice(null), 2000)
   }
@@ -121,12 +165,10 @@ function OptionsApp() {
               style={inputStyle}
               value={settings.activeEngine}
               onChange={(e) =>
-                setSettings({
-                  ...settings,
-                  activeEngine: e.currentTarget.value === "openai-compatible"
-                    ? "openai-compatible"
-                    : "google-free",
-                })
+                updateField(
+                  "activeEngine",
+                  e.currentTarget.value === "openai-compatible" ? "openai-compatible" : "google-free",
+                )
               }
             >
               <option value="google-free">Google 免费 (translate-pa)</option>
@@ -139,12 +181,10 @@ function OptionsApp() {
               style={inputStyle}
               value={settings.displayMode}
               onChange={(e) =>
-                setSettings({
-                  ...settings,
-                  displayMode: e.currentTarget.value === "translation-only"
-                    ? "translation-only"
-                    : "bilingual",
-                })
+                updateField(
+                  "displayMode",
+                  e.currentTarget.value === "translation-only" ? "translation-only" : "bilingual",
+                )
               }
             >
               <option value="bilingual">双语对照</option>
@@ -156,7 +196,7 @@ function OptionsApp() {
             <input
               style={inputStyle}
               value={settings.sourceLang}
-              onInput={(e) => setSettings({ ...settings, sourceLang: e.currentTarget.value })}
+              onInput={(e) => updateField("sourceLang", e.currentTarget.value)}
             />
           </label>
           <label>
@@ -164,7 +204,7 @@ function OptionsApp() {
             <input
               style={inputStyle}
               value={settings.targetLang}
-              onInput={(e) => setSettings({ ...settings, targetLang: e.currentTarget.value })}
+              onInput={(e) => updateField("targetLang", e.currentTarget.value)}
             />
           </label>
         </div>
@@ -172,10 +212,17 @@ function OptionsApp() {
         <label style={{ display: "flex", alignItems: "center", gap: "8px" }}>
           <input
             type="checkbox"
+            checked={settings.mainContentOnly}
+            onChange={(e) => updateField("mainContentOnly", e.currentTarget.checked)}
+          />
+          <span>仅翻译主体正文</span>
+        </label>
+
+        <label style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <input
+            type="checkbox"
             checked={settings.autoTranslateDynamic}
-            onChange={(e) =>
-              setSettings({ ...settings, autoTranslateDynamic: e.currentTarget.checked })
-            }
+            onChange={(e) => updateField("autoTranslateDynamic", e.currentTarget.checked)}
           />
           <span>自动监听动态增量内容与折叠区域展开</span>
         </label>
@@ -184,7 +231,7 @@ function OptionsApp() {
           <input
             type="checkbox"
             checked={settings.enableCache}
-            onChange={(e) => setSettings({ ...settings, enableCache: e.currentTarget.checked })}
+            onChange={(e) => updateField("enableCache", e.currentTarget.checked)}
           />
           <span>启用本地 IndexedDB 段落缓存</span>
         </label>
@@ -216,10 +263,7 @@ function OptionsApp() {
             style={inputStyle}
             value={settings.openai.baseUrl}
             onInput={(e) =>
-              setSettings({
-                ...settings,
-                openai: { ...settings.openai, baseUrl: e.currentTarget.value },
-              })
+              updateField("openai", { ...settings.openai, baseUrl: e.currentTarget.value })
             }
           />
         </label>
@@ -231,10 +275,7 @@ function OptionsApp() {
               style={inputStyle}
               value={settings.openai.model}
               onInput={(e) =>
-                setSettings({
-                  ...settings,
-                  openai: { ...settings.openai, model: e.currentTarget.value },
-                })
+                updateField("openai", { ...settings.openai, model: e.currentTarget.value })
               }
             />
           </label>
@@ -245,10 +286,7 @@ function OptionsApp() {
               style={inputStyle}
               value={settings.openai.apiKey}
               onInput={(e) =>
-                setSettings({
-                  ...settings,
-                  openai: { ...settings.openai, apiKey: e.currentTarget.value },
-                })
+                updateField("openai", { ...settings.openai, apiKey: e.currentTarget.value })
               }
             />
           </label>
@@ -259,9 +297,9 @@ function OptionsApp() {
             type="checkbox"
             checked={settings.openai.disableThinking}
             onChange={(e) =>
-              setSettings({
-                ...settings,
-                openai: { ...settings.openai, disableThinking: e.currentTarget.checked },
+              updateField("openai", {
+                ...settings.openai,
+                disableThinking: e.currentTarget.checked,
               })
             }
           />
@@ -284,15 +322,12 @@ function OptionsApp() {
             style={inputStyle}
             value={settings.skipRules.disabledHosts.join("\n")}
             onInput={(e) =>
-              setSettings({
-                ...settings,
-                skipRules: {
-                  ...settings.skipRules,
-                  disabledHosts: e.currentTarget.value
-                    .split("\n")
-                    .map((s) => s.trim())
-                    .filter(Boolean),
-                },
+              updateField("skipRules", {
+                ...settings.skipRules,
+                disabledHosts: e.currentTarget.value
+                  .split("\n")
+                  .map((s) => s.trim())
+                  .filter(Boolean),
               })
             }
           />
@@ -304,15 +339,12 @@ function OptionsApp() {
             style={inputStyle}
             value={settings.skipRules.excludeSelectors.join("\n")}
             onInput={(e) =>
-              setSettings({
-                ...settings,
-                skipRules: {
-                  ...settings.skipRules,
-                  excludeSelectors: e.currentTarget.value
-                    .split("\n")
-                    .map((s) => s.trim())
-                    .filter(Boolean),
-                },
+              updateField("skipRules", {
+                ...settings.skipRules,
+                excludeSelectors: e.currentTarget.value
+                  .split("\n")
+                  .map((s) => s.trim())
+                  .filter(Boolean),
               })
             }
           />

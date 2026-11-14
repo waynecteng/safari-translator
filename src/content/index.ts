@@ -413,7 +413,10 @@ export class PageTranslatorSession {
           }
           this.containerLengths.delete(target)
           this.containerVersions.set(target, (this.containerVersions.get(target) ?? 0) + 1)
-          this.renderManager.clearContainer(target)
+          const swapNodes = this.renderManager.getSwapNodesForContainer(target)
+          this.dynamicObserver.withIgnoredCharacterData(swapNodes, () => {
+            this.renderManager.clearContainer(target)
+          })
         }
       }
       refreshTargets.push(target)
@@ -590,13 +593,17 @@ export class PageTranslatorSession {
             }
 
             if (entry.mode === "swap") {
-              const swapOutcome = this.renderManager.commitSwap({
-                unit: entry.unit,
-                apply: () => applySwapPlan(entry.swapPlan, out),
-                fallbackPayload: entry.bilingualPayload,
-                translatedFallbackText: out,
-                styleCache: this.styleCache,
-              })
+              const swapOutcome = this.dynamicObserver.withIgnoredCharacterData(
+                entry.swapPlan.slots.map((slot) => slot.textNode),
+                () =>
+                  this.renderManager.commitSwap({
+                    unit: entry.unit,
+                    apply: () => applySwapPlan(entry.swapPlan, out),
+                    fallbackPayload: entry.bilingualPayload,
+                    translatedFallbackText: out,
+                    styleCache: this.styleCache,
+                  }),
+              )
               if (!swapOutcome.usedFallbackBilingual) {
                 const postSwapLen = measureContainerTextLength(entry.unit.container)
                 this.containerLengths.set(entry.unit.container, postSwapLen)

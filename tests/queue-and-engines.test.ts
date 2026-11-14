@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest"
-import { TranslationCache } from "@/background/cache"
+import { hashTranslationKey, TranslationCache } from "@/background/cache"
 import { BatchCountMismatchError, translateWithGoogle } from "@/background/engines/google"
 import { buildEndpointUrl, translateWithOpenAI } from "@/background/engines/openai"
-import { handleMessage, sendTabCommand } from "@/background/index"
+import { cycleDisplayModeOnTab, handleMessage, sendTabCommand } from "@/background/index"
 import { ProxyFetchError } from "@/background/proxy-fetch"
 import { CancelScopeManager, getBatchLimits, TranslationQueue } from "@/background/queue"
 import { resolveSubmissionProfile } from "@/content/index"
@@ -398,6 +398,334 @@ describe("cache, dedup queue, and engine adapters", () => {
         { tab: { id: 7 }, frameId: 1 } as chrome.runtime.MessageSender,
       )
       expect(setBadgeText).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("mixes full 64-bit hash lanes on ASCII keys and avoids repeat IndexedDB getAll scans", async () => {
+    const hashA = hashTranslationKey(["example.com", "en", "hello"])
+    const hashB = hashTranslationKey(["example.com", "en", "hellp"])
+    expect(hashA).toHaveLength(16)
+    expect(hashB).toHaveLength(16)
+    // Both upper 32-bit lane (h1) and lower 32-bit lane (h2) must diverge on pure ASCII input
+    expect(hashA.slice(0, 8)).not.toBe(hashB.slice(0, 8))
+    expect(hashA.slice(8)).not.toBe(hashB.slice(8))
+
+    let getAllCalls = 0
+    const rows = new Map<string, { key: string; host: string; translation: string; byteSize: number; lastAccessedAt: number }>()
+
+    const makeReq = <T,>(run: () => T) => {
+      const req: { result?: T; onsuccess: (() => void) | null; onerror: (() => void) | null } = {
+        onsuccess: null,
+        onerror: null,
+      }
+      queueMicrotask(() => {
+        req.result = run()
+        req.onsuccess?.()
+      })
+      return req
+    }
+
+    const fakeDb = {
+      transaction: () => {
+        const tx: { oncomplete: (() => void) | null; onerror: (() => void) | null; objectStore: () => unknown } = {
+          oncomplete: null,
+          onerror: null,
+          objectStore: () => ({
+            get: (key: string) => makeReq(() => rows.get(key)),
+            put: (rec: { key: string; host: string; translation: string; byteSize: number; lastAccessedAt: number }) => {
+              rows.set(rec.key, rec)
+            },
+            clear: () => {
+              rows.clear()
+            },
+            getAll: () => {
+              getAllCalls += 1
+              return makeReq(() => Array.from(rows.values()))
+            },
+            index: (name: string) => ({
+              openCursor: (range?: { onlyValue?: string }) => {
+                const items = Array.from(rows.values())
+                  .filter((r) => (name === "host" && range?.onlyValue ? r.host === range.onlyValue : true))
+                  .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt)
+                let idx = 0
+                const req: { result: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null } = {
+                  result: null,
+                  onsuccess: null,
+                  onerror: null,
+                }
+                const emit = () => {
+                  queueMicrotask(() => {
+                    const current = items[idx]
+                    if (!current) {
+                      req.result = null
+                      req.onsuccess?.()
+                      return
+                    }
+                    req.result = {
+                      value: current,
+                      delete: () => {
+                        rows.delete(current.key)
+                      },
+                      continue: () => {
+                        idx += 1
+                        emit()
+                      },
+                    }
+                    req.onsuccess?.()
+                  })
+                }
+                emit()
+                return req
+              },
+            }),
+          }),
+        }
+        queueMicrotask(() => queueMicrotask(() => tx.oncomplete?.()))
+        return tx
+      },
+    }
+
+    vi.stubGlobal("IDBKeyRange", { only: (onlyValue: string) => ({ onlyValue }) })
+    vi.stubGlobal("indexedDB", {
+      open: () => {
+        const req: { result: unknown; onupgradeneeded: (() => void) | null; onsuccess: (() => void) | null; onerror: (() => void) | null } = {
+          result: fakeDb,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+        }
+        queueMicrotask(() => req.onsuccess?.())
+        return req
+      },
+    })
+
+    try {
+      const dbCache = new TranslationCache(2, 10_000)
+      await dbCache.set("k1", "a.com", "one")
+      await new Promise((r) => setTimeout(r, 3))
+      await dbCache.set("k1", "a.com", "updated-one")
+      await new Promise((r) => setTimeout(r, 3))
+      await dbCache.set("k2", "b.com", "two")
+      await new Promise((r) => setTimeout(r, 3))
+      await dbCache.set("k3", "a.com", "three")
+
+      // Cold-start scan happens at most once across writes, overwrites, and evictions
+      expect(getAllCalls).toBe(1)
+      const statsAfterEvict = await dbCache.getStats()
+      expect(statsAfterEvict.entryCount).toBe(2)
+
+      await dbCache.clear("b.com")
+      const statsAfterHostClear = await dbCache.getStats()
+      expect(statsAfterHostClear.entryCount).toBe(1)
+      expect(getAllCalls).toBe(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("keeps OpenAI inline %% intact and stops injecting <br data-st-lb> into Google HTML slots", async () => {
+    const openAiBodies: Array<Record<string, unknown>> = []
+    const googleBodies: unknown[] = []
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input)
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>
+      if (url.includes("translate-pa.googleapis.com")) {
+        googleBodies.push(parsed)
+        return new Response(
+          JSON.stringify([['<span data-st-s="0">第一行\n第二行</span>']]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        )
+      }
+      openAiBodies.push(parsed)
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: '在 C 中使用 printf("%%") 与 %%time 调试。\n\n%%\n\n第二段结束。',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      )
+    })
+
+    try {
+      const openAiOut = await translateWithOpenAI({
+        config: {
+          baseUrl: "https://api.example.com/v1",
+          apiKey: "sk-test",
+          model: "gpt-test",
+          temperature: 0.2,
+          disableThinking: false,
+        },
+        items: [
+          makeItem("p1", 'Use printf("%%") and %%time to inspect.'),
+          makeItem("p2", "Second paragraph."),
+        ],
+        sourceLang: "en",
+        targetLang: "zh-CN",
+      })
+      expect(openAiOut).toEqual(['在 C 中使用 printf("%%") 与 %%time 调试。', "第二段结束。"])
+      const sysMsg = (openAiBodies[0]?.messages as Array<{ role: string; content: string }>)[0]?.content ?? ""
+      expect(sysMsg).not.toContain("numbered")
+
+      const googleOut = await translateWithGoogle({
+        items: [
+          {
+            key: "h1",
+            text: '<span data-st-s="0">Line one\nLine two</span>',
+            format: "html",
+            preserveLineBreaks: true,
+          },
+        ],
+        sourceLang: "en",
+        targetLang: "zh-CN",
+      })
+      expect(googleOut).toEqual(['<span data-st-s="0">第一行\n第二行</span>'])
+      expect(JSON.stringify(googleBodies[0])).not.toContain("data-st-lb")
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  it("isolates inflightSingle dedup cancellations across independent scopeKeys", async () => {
+    const cache = new TranslationCache()
+    const capturedSignals: AbortSignal[] = []
+    let resolveEngine!: (value: string[]) => void
+
+    const queue = new TranslationQueue(cache, async ({ signal }) => {
+      capturedSignals.push(signal)
+      return new Promise<string[]>((resolve, reject) => {
+        resolveEngine = resolve
+        signal.addEventListener("abort", () => {
+          reject(new ProxyFetchError("aborted", "Translation request was cancelled", undefined, false))
+        })
+      })
+    })
+
+    const reqA = queue.translateBatch({
+      scopeKey: "scope-owner",
+      host: "example.com",
+      sourceLang: "en",
+      targetLang: "zh-CN",
+      engine: SAMPLE_ENGINE,
+      enableCache: false,
+      items: [makeItem("k1", "Shared text")],
+    })
+    const reqB = queue.translateBatch({
+      scopeKey: "scope-waiter",
+      host: "example.com",
+      sourceLang: "en",
+      targetLang: "zh-CN",
+      engine: SAMPLE_ENGINE,
+      enableCache: false,
+      items: [makeItem("k1", "Shared text")],
+    })
+
+    await new Promise((r) => setTimeout(r, 15))
+    expect(capturedSignals).toHaveLength(1)
+
+    // Cancelling the owner rejects only scope-owner without aborting the shared engine call needed by scope-waiter
+    expect(queue.cancelScopes.cancel("scope-owner")).toBe(1)
+    await expect(reqA).rejects.toMatchObject({ kind: "aborted" })
+    expect(capturedSignals[0]?.aborted).toBe(false)
+
+    resolveEngine(["ZH:Shared text"])
+    await expect(reqB).resolves.toEqual({ translations: ["ZH:Shared text"], fromCacheCount: 0 })
+
+    // When ALL waiting scopes cancel, the underlying engine signal must abort promptly
+    const cache2 = new TranslationCache()
+    const allSignals: AbortSignal[] = []
+    const queue2 = new TranslationQueue(cache2, async ({ signal }) => {
+      allSignals.push(signal)
+      return new Promise<string[]>((_resolve, reject) => {
+        signal.addEventListener("abort", () => {
+          reject(new ProxyFetchError("aborted", "Translation request was cancelled", undefined, false))
+        })
+      })
+    })
+
+    const p1 = queue2.translateBatch({
+      scopeKey: "s1",
+      host: "example.com",
+      sourceLang: "en",
+      targetLang: "zh-CN",
+      engine: SAMPLE_ENGINE,
+      enableCache: false,
+      items: [makeItem("k2", "Both cancelled")],
+    })
+    const p2 = queue2.translateBatch({
+      scopeKey: "s2",
+      host: "example.com",
+      sourceLang: "en",
+      targetLang: "zh-CN",
+      engine: SAMPLE_ENGINE,
+      enableCache: false,
+      items: [makeItem("k2", "Both cancelled")],
+    })
+    await new Promise((r) => setTimeout(r, 15))
+
+    queue2.cancelScopes.cancel("s2")
+    await expect(p2).rejects.toMatchObject({ kind: "aborted" })
+    expect(allSignals[0]?.aborted).toBe(false)
+
+    queue2.cancelScopes.cancel("s1")
+    await expect(p1).rejects.toMatchObject({ kind: "aborted" })
+    expect(allSignals[0]?.aborted).toBe(true)
+  })
+
+  it("auto-injects scripts and updates badge when cycling display mode on an unloaded tab", async () => {
+    const store: Record<string, unknown> = {}
+    const injectedFiles: string[] = []
+    const setBadgeText = vi.fn(async () => undefined)
+    let injected = false
+
+    vi.stubGlobal("browser", {
+      storage: {
+        local: {
+          get: async (key: string) => ({ [key]: store[key] }),
+          set: async (items: Record<string, unknown>) => {
+            Object.assign(store, items)
+          },
+        },
+      },
+      action: { setBadgeText },
+      tabs: {
+        sendMessage: async (_tabId: number, msg: { type: string; mode?: string }) => {
+          if (!injected) {
+            throw new Error("Could not establish connection. Receiving end does not exist.")
+          }
+          expect(msg).toEqual({ type: "CMD_SET_DISPLAY_MODE", mode: "translation-only" })
+          return {
+            status: "translated",
+            displayMode: "translation-only",
+            mainContentOnly: false,
+            translatedCount: 4,
+            pendingCount: 0,
+            skippedReason: null,
+            lastError: null,
+            host: "github.com",
+          }
+        },
+        insertCSS: async (_tabId: number, details: { file?: string }) => {
+          if (details.file) injectedFiles.push(details.file)
+        },
+        executeScript: async (_tabId: number, details: { file?: string }) => {
+          if (details.file) injectedFiles.push(details.file)
+          injected = true
+          return []
+        },
+      },
+    })
+
+    try {
+      await cycleDisplayModeOnTab(42, "https://github.com/morluto/rea")
+      expect(injectedFiles).toEqual(["content.css", "content.js"])
+      expect(setBadgeText).toHaveBeenCalledWith({ tabId: 42, text: "译" })
     } finally {
       vi.unstubAllGlobals()
     }

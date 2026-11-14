@@ -21,25 +21,36 @@ export interface CacheStats {
 }
 
 export function hashTranslationKey(parts: readonly string[]): string {
-  // 64-bit FNV-1a encoded as 16-char hex, fast and deterministic with zero async overhead
+  // 64-bit dual-lane FNV-1a encoded as 16-char hex so both halves mix every byte even on ASCII
   let h1 = 0x811c9dc5
-  let h2 = 0x811c9dc5
+  let h2 = 0x9e3779b9
   for (const part of parts) {
     for (let i = 0; i < part.length; i += 1) {
       const ch = part.charCodeAt(i)
-      h1 ^= ch & 0xff
+      const lo = ch & 0xff
+      const hi = (ch >>> 8) & 0xff
+      h1 ^= lo
       h1 = Math.imul(h1, 0x01000193)
-      h2 ^= (ch >>> 8) & 0xff
+      h1 ^= hi
+      h1 = Math.imul(h1, 0x01000193)
+
+      h2 ^= (ch ^ ((i + 1) * 31)) & 0xff
+      h2 = Math.imul(h2, 0x01000193)
+      h2 ^= hi
       h2 = Math.imul(h2, 0x01000193)
     }
     h1 ^= 0x1f
     h1 = Math.imul(h1, 0x01000193)
+    h2 ^= 0x1f
+    h2 = Math.imul(h2, 0x01000193)
   }
   return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`
 }
 
 export class TranslationCache {
   private dbPromise: Promise<IDBDatabase | null> | null = null
+  private dbStats: CacheStats | null = null
+  private dbStatsPromise: Promise<CacheStats> | null = null
   private readonly memoryFallback = new Map<string, CacheRecord>()
 
   constructor(
@@ -124,31 +135,62 @@ export class TranslationCache {
       return
     }
 
+    const stats = await this.ensureStats(db)
+    let isNew = true
+    let oldByteSize = 0
+    let writeSucceeded = false
+
     await new Promise<void>((resolve) => {
       try {
         const tx = db.transaction(STORE_NAME, "readwrite")
         const store = tx.objectStore(STORE_NAME)
-        store.put(record)
-        tx.oncomplete = () => resolve()
+        const existingReq = store.get(key)
+        existingReq.onsuccess = () => {
+          const parsed = CacheRecordSchema.safeParse(existingReq.result)
+          if (parsed.success) {
+            isNew = false
+            oldByteSize = parsed.data.byteSize
+          }
+          store.put(record)
+        }
+        existingReq.onerror = () => {
+          store.put(record)
+        }
+        tx.oncomplete = () => {
+          writeSucceeded = true
+          resolve()
+        }
         tx.onerror = () => resolve()
       } catch {
         resolve()
       }
     })
 
-    await this.evictDbIfNeeded(db)
-  }
-
-  async getStats(): Promise<CacheStats> {
-    const db = await this.openDb()
-    if (!db) {
-      let approxBytes = 0
-      for (const rec of this.memoryFallback.values()) {
-        approxBytes += rec.byteSize
+    if (writeSucceeded) {
+      if (isNew) {
+        stats.entryCount += 1
       }
-      return { entryCount: this.memoryFallback.size, approxBytes }
+      stats.approxBytes = Math.max(0, stats.approxBytes - oldByteSize + record.byteSize)
     }
 
+    if (stats.entryCount > this.maxEntries || stats.approxBytes > this.maxBytes) {
+      await this.evictDbIfNeeded(db)
+    }
+  }
+
+  private async ensureStats(db: IDBDatabase): Promise<CacheStats> {
+    if (this.dbStats) return this.dbStats
+    if (!this.dbStatsPromise) {
+      this.dbStatsPromise = this.readFullStatsFromDb(db).then((stats) => {
+        this.dbStats = stats
+        this.dbStatsPromise = null
+        return stats
+      })
+    }
+    return this.dbStatsPromise
+  }
+
+  private readFullStatsFromDb(db: IDBDatabase): Promise<CacheStats> {
     return new Promise<CacheStats>((resolve) => {
       try {
         const tx = db.transaction(STORE_NAME, "readonly")
@@ -175,6 +217,20 @@ export class TranslationCache {
     })
   }
 
+  async getStats(): Promise<CacheStats> {
+    const db = await this.openDb()
+    if (!db) {
+      let approxBytes = 0
+      for (const rec of this.memoryFallback.values()) {
+        approxBytes += rec.byteSize
+      }
+      return { entryCount: this.memoryFallback.size, approxBytes }
+    }
+
+    const stats = await this.ensureStats(db)
+    return { ...stats }
+  }
+
   async clear(host?: string): Promise<void> {
     const db = await this.openDb()
     if (!db) {
@@ -188,25 +244,43 @@ export class TranslationCache {
       return
     }
 
+    if (this.dbStatsPromise) {
+      await this.dbStatsPromise
+    }
+
     await new Promise<void>((resolve) => {
       try {
         const tx = db.transaction(STORE_NAME, "readwrite")
         const store = tx.objectStore(STORE_NAME)
         if (!host) {
           store.clear()
-          tx.oncomplete = () => resolve()
+          tx.oncomplete = () => {
+            this.dbStats = { entryCount: 0, approxBytes: 0 }
+            resolve()
+          }
           tx.onerror = () => resolve()
           return
         }
+        let deletedCount = 0
+        let deletedBytes = 0
         const index = store.index("host")
         const req = index.openCursor(IDBKeyRange.only(host))
         req.onsuccess = () => {
           const cursor = req.result
           if (!cursor) return
+          const parsed = CacheRecordSchema.safeParse(cursor.value)
+          deletedCount += 1
+          deletedBytes += parsed.success ? parsed.data.byteSize : 0
           cursor.delete()
           cursor.continue()
         }
-        tx.oncomplete = () => resolve()
+        tx.oncomplete = () => {
+          if (this.dbStats) {
+            this.dbStats.entryCount = Math.max(0, this.dbStats.entryCount - deletedCount)
+            this.dbStats.approxBytes = Math.max(0, this.dbStats.approxBytes - deletedBytes)
+          }
+          resolve()
+        }
         tx.onerror = () => resolve()
       } catch {
         resolve()
@@ -236,7 +310,7 @@ export class TranslationCache {
   }
 
   private async evictDbIfNeeded(db: IDBDatabase): Promise<void> {
-    const stats = await this.getStats()
+    const stats = await this.ensureStats(db)
     if (stats.entryCount <= this.maxEntries && stats.approxBytes <= this.maxBytes) return
 
     await new Promise<void>((resolve) => {
@@ -244,17 +318,18 @@ export class TranslationCache {
         const tx = db.transaction(STORE_NAME, "readwrite")
         const store = tx.objectStore(STORE_NAME)
         const index = store.index("lastAccessedAt")
-        let remainingCount = stats.entryCount
-        let remainingBytes = stats.approxBytes
         const req = index.openCursor()
         req.onsuccess = () => {
           const cursor = req.result
-          if (!cursor || (remainingCount <= this.maxEntries && remainingBytes <= this.maxBytes)) {
+          if (!cursor || (stats.entryCount <= this.maxEntries && stats.approxBytes <= this.maxBytes)) {
             return
           }
           const parsed = CacheRecordSchema.safeParse(cursor.value)
-          remainingCount -= 1
-          remainingBytes -= parsed.success ? parsed.data.byteSize : 256
+          stats.entryCount = Math.max(0, stats.entryCount - 1)
+          stats.approxBytes = Math.max(
+            0,
+            stats.approxBytes - (parsed.success ? parsed.data.byteSize : 256),
+          )
           cursor.delete()
           cursor.continue()
         }

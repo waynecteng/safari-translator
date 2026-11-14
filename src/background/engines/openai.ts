@@ -4,7 +4,7 @@ import { ProxyFetchError, proxyFetchJson } from "../proxy-fetch"
 import { BatchCountMismatchError } from "./google"
 
 const BATCH_SEPARATOR = "\n\n%%\n\n"
-const BATCH_SPLIT_RE = /\n*\s*%%\s*\n*/
+const BATCH_SPLIT_RE = /(?:^|\r?\n)[ \t]*%%[ \t]*(?=\r?\n|$)/
 const THINK_BLOCK_RE = /<think>[\s\S]*?<\/think>/gi
 
 const OpenAIChoiceSchema = z.object({
@@ -57,7 +57,7 @@ function buildSystemPrompt(options: {
     ? "Preserve every HTML tag and its attributes verbatim; only translate visible prose inside or between tags."
     : "Preserve every placeholder token formatted like {{0}}, {{1}}, etc. verbatim and do not wrap the output in markdown."
   const batchRule = options.isBatch
-    ? "You will receive multiple numbered segments separated strictly by a line containing %%. Return ONLY the translated segments separated by %% on its own line in the exact same order and count."
+    ? "You will receive multiple segments separated strictly by a line containing %%. Return ONLY the translated segments separated by %% on its own line in the exact same order and count."
     : "Return ONLY the translated text with zero explanations or preamble."
   const sourceDesc = options.sourceLang === "auto" ? "the detected source language" : options.sourceLang
   return `You are a precise translation engine translating from ${sourceDesc} into ${options.targetLang}. ${formatRule} ${batchRule}`

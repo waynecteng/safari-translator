@@ -117,12 +117,37 @@ export class DynamicDomObserver {
   private pendingTargets = new Set<Element>()
   private deferredTimers = new Map<Element, ReturnType<typeof setTimeout>>()
   private lastSeenLength = new Map<Element, number>()
+  private readonly ignoredTextNodes = new WeakSet<Node>()
   private flushTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(
     private readonly tracker: StableWindowTracker,
     private readonly onStableContainers: (containers: Element[]) => void,
   ) {}
+
+  withIgnoredCharacterData<T>(nodes: Iterable<Node>, fn: () => T): T {
+    const captured = Array.from(nodes)
+    for (const node of captured) {
+      this.ignoredTextNodes.add(node)
+    }
+    try {
+      return fn()
+    } finally {
+      // Queue cleanup AFTER synchronous writes inside `fn()` so it executes after the
+      // browser's MutationObserver delivery microtask.
+      const schedule =
+        typeof queueMicrotask === "function"
+          ? queueMicrotask
+          : (cb: () => void) => {
+              void Promise.resolve().then(cb)
+            }
+      schedule(() => {
+        for (const node of captured) {
+          this.ignoredTextNodes.delete(node)
+        }
+      })
+    }
+  }
 
   recordSettledLength(container: Element, length = measureContainerTextLength(container)): void {
     this.lastSeenLength.set(container, length)
@@ -138,13 +163,15 @@ export class DynamicDomObserver {
 
     this.observer = new MutationObserver((records) => {
       for (const rec of records) {
+        if (rec.type === "characterData" && this.ignoredTextNodes.has(rec.target)) {
+          continue
+        }
         if (rec.type === "attributes") {
           const name = rec.attributeName
           if (
             name === TRANSLATED_ATTR ||
             name === DYNAMIC_SKIP_ATTR ||
-            name === "data-st-clamp-unlocked" ||
-            name === "data-st-deferred"
+            name === "data-st-clamp-unlocked"
           ) {
             continue
           }

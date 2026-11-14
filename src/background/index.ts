@@ -329,20 +329,20 @@ function isTranslatableUrl(url: string): boolean {
   return url.startsWith("http://") || url.startsWith("https://") || url.startsWith("file://")
 }
 
-async function cycleDisplayModeOnTab(tabId: number): Promise<void> {
+export async function cycleDisplayModeOnTab(tabId: number, tabUrl?: string): Promise<void> {
   const settings = await loadSettings()
   const nextMode: DisplayMode =
     settings.displayMode === "bilingual" ? "translation-only" : "bilingual"
   await storageSet(STORAGE_SETTINGS_KEY, { ...settings, displayMode: nextMode })
   try {
-    const res = await sendTabMessage<unknown>(tabId, {
-      type: "CMD_SET_DISPLAY_MODE",
-      mode: nextMode,
-    })
-    const parsed = PageSessionSnapshotSchema.safeParse(res)
-    if (parsed.success) await updateTabBadge(tabId, parsed.data)
+    const snapshot = await sendTabCommand(
+      tabId,
+      { type: "CMD_SET_DISPLAY_MODE", mode: nextMode },
+      tabUrl,
+    )
+    await updateTabBadge(tabId, snapshot)
   } catch {
-    // Ignore tabs without content script
+    // Ignore tabs without content script or non-injectable pages
   }
 }
 
@@ -377,7 +377,7 @@ function setupLifecycle(): void {
               )
               await updateTabBadge(tabId, snapshot)
             } else if (info.menuItemId === MENU_SWITCH_MODE_ID) {
-              await cycleDisplayModeOnTab(tabId)
+              await cycleDisplayModeOnTab(tabId, tab.url)
             }
           } catch {
             // Ignore restricted or unloaded tabs
@@ -405,7 +405,7 @@ function setupLifecycle(): void {
           // Ignore non-injectable pages
         }
       } else if (command === "toggle-display-mode") {
-        await cycleDisplayModeOnTab(tab.id)
+        await cycleDisplayModeOnTab(tab.id, tab.url)
       }
     })()
   })

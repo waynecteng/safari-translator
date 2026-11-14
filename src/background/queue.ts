@@ -255,8 +255,43 @@ export function computeBatchTimeoutMs(items: readonly TranslateItem[], engine: E
   return Math.min(120_000, base + totalChars * perChar)
 }
 
+interface InflightEntry {
+  cacheKey: string
+  promise: Promise<string>
+  resolve: (value: string) => void
+  reject: (reason: unknown) => void
+  waiters: Set<AbortSignal>
+  checkChunkAbort: () => void
+}
+
+function createAbortError(): ProxyFetchError {
+  return new ProxyFetchError("aborted", "Translation request was cancelled", undefined, false)
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(createAbortError())
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(createAbortError())
+    }
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
 export class TranslationQueue {
-  private readonly inflightSingle = new Map<string, Promise<string>>()
+  private readonly inflightSingle = new Map<string, InflightEntry>()
   readonly cancelScopes = new CancelScopeManager()
   private readonly googleGate: DispatchGate
   private readonly localLlmGate: DispatchGate
@@ -320,91 +355,158 @@ export class TranslationQueue {
       return { translations: results, fromCacheCount }
     }
 
-    interface DeferredSlot {
-      promise: Promise<string>
-      resolve: (value: string) => void
-      reject: (reason: unknown) => void
-    }
+    const batchController = this.cancelScopes.register(input.scopeKey)
+    const waiterCleanups: Array<() => void> = []
 
-    const remaining: typeof misses = []
-    const awaitingInflight: Array<{ index: number; promise: Promise<string> }> = []
-    const ownedDeferred = new Map<string, DeferredSlot>()
-
-    for (const miss of misses) {
-      const existing = this.inflightSingle.get(miss.cacheKey)
-      if (existing) {
-        awaitingInflight.push({ index: miss.index, promise: existing })
-        continue
+    const attachWaiter = (entry: InflightEntry): void => {
+      if (batchController.signal.aborted || entry.waiters.has(batchController.signal)) return
+      entry.waiters.add(batchController.signal)
+      const onAbort = () => {
+        entry.waiters.delete(batchController.signal)
+        entry.checkChunkAbort()
       }
-      let resolve!: (value: string) => void
-      let reject!: (reason: unknown) => void
-      const promise = new Promise<string>((res, rej) => {
-        resolve = res
-        reject = rej
+      batchController.signal.addEventListener("abort", onAbort, { once: true })
+      waiterCleanups.push(() => {
+        entry.waiters.delete(batchController.signal)
+        batchController.signal.removeEventListener("abort", onAbort)
       })
-      // Avoid unhandled rejection warnings if owner throws before awaiter runs
-      promise.catch(() => undefined)
-      this.inflightSingle.set(miss.cacheKey, promise)
-      ownedDeferred.set(miss.cacheKey, { promise, resolve, reject })
-      remaining.push(miss)
     }
 
     try {
+      if (batchController.signal.aborted) {
+        throw createAbortError()
+      }
+
+      const remaining: Array<{ miss: (typeof misses)[number]; entry: InflightEntry }> = []
+      const itemBindings: Array<{ index: number; entry: InflightEntry }> = []
+
+      for (const miss of misses) {
+        const existing = this.inflightSingle.get(miss.cacheKey)
+        if (existing) {
+          attachWaiter(existing)
+          itemBindings.push({ index: miss.index, entry: existing })
+          continue
+        }
+        let resolve!: (value: string) => void
+        let reject!: (reason: unknown) => void
+        const promise = new Promise<string>((res, rej) => {
+          resolve = res
+          reject = rej
+        })
+        // Avoid unhandled rejection warnings when all callers abort or fail independently
+        promise.catch(() => undefined)
+        const entry: InflightEntry = {
+          cacheKey: miss.cacheKey,
+          promise,
+          resolve,
+          reject,
+          waiters: new Set<AbortSignal>(),
+          checkChunkAbort: () => undefined,
+        }
+        attachWaiter(entry)
+        this.inflightSingle.set(miss.cacheKey, entry)
+        remaining.push({ miss, entry })
+        itemBindings.push({ index: miss.index, entry })
+      }
+
       const chunks = chunkTranslateItems(
-        remaining.map((m) => m.item),
+        remaining.map((r) => r.miss.item),
         getBatchLimits(input.engine),
       )
       let cursor = 0
-
-      for (const chunk of chunks) {
+      const chunkPlans = chunks.map((chunk) => {
         const slice = remaining.slice(cursor, cursor + chunk.length)
         cursor += chunk.length
-        const translatedChunk = await this.translateChunkWithFallback(input, chunk)
-
-        for (let i = 0; i < slice.length; i += 1) {
-          const target = slice[i]
-          if (!target) continue
-          const translated = translatedChunk[i] ?? ""
-          results[target.index] = translated
-          if (input.enableCache && translated.length > 0) {
-            await this.cache.set(target.cacheKey, input.host, translated)
+        const chunkController = new AbortController()
+        const checkChunkAbort = () => {
+          if (slice.every((item) => item.entry.waiters.size === 0)) {
+            chunkController.abort(createAbortError())
           }
-          ownedDeferred.get(target.cacheKey)?.resolve(translated)
-          this.inflightSingle.delete(target.cacheKey)
-          ownedDeferred.delete(target.cacheKey)
+        }
+        for (const item of slice) {
+          item.entry.checkChunkAbort = checkChunkAbort
+        }
+        checkChunkAbort()
+        return { chunk, slice, chunkController }
+      })
+
+      const runOwnerWork = async (): Promise<void> => {
+        const settledKeys = new Set<string>()
+        try {
+          for (const plan of chunkPlans) {
+            if (
+              plan.chunkController.signal.aborted ||
+              plan.slice.every((item) => item.entry.waiters.size === 0)
+            ) {
+              for (const item of plan.slice) {
+                settledKeys.add(item.entry.cacheKey)
+                this.inflightSingle.delete(item.entry.cacheKey)
+                item.entry.reject(createAbortError())
+              }
+              continue
+            }
+
+            const translatedChunk = await this.translateChunkWithFallback(
+              input,
+              plan.chunk,
+              plan.chunkController.signal,
+            )
+
+            for (let i = 0; i < plan.slice.length; i += 1) {
+              const target = plan.slice[i]
+              if (!target) continue
+              const translated = translatedChunk[i] ?? ""
+              if (input.enableCache && translated.length > 0) {
+                await this.cache.set(target.miss.cacheKey, input.host, translated)
+              }
+              settledKeys.add(target.entry.cacheKey)
+              this.inflightSingle.delete(target.entry.cacheKey)
+              target.entry.resolve(translated)
+            }
+          }
+        } catch (err) {
+          for (const item of remaining) {
+            if (settledKeys.has(item.entry.cacheKey)) continue
+            settledKeys.add(item.entry.cacheKey)
+            this.inflightSingle.delete(item.entry.cacheKey)
+            item.entry.reject(err)
+          }
         }
       }
-    } catch (err) {
-      for (const [key, slot] of ownedDeferred.entries()) {
-        slot.reject(err)
-        this.inflightSingle.delete(key)
+
+      const ownerWorkPromise = remaining.length > 0 ? runOwnerWork() : Promise.resolve()
+
+      await Promise.all(
+        itemBindings.map(async (binding) => {
+          results[binding.index] = await awaitWithAbort(binding.entry.promise, batchController.signal)
+        }),
+      )
+      await ownerWorkPromise
+
+      return { translations: results, fromCacheCount }
+    } finally {
+      for (const cleanup of waiterCleanups) {
+        cleanup()
       }
-      ownedDeferred.clear()
-      throw err
+      this.cancelScopes.release(input.scopeKey, batchController)
     }
-
-    for (const pending of awaitingInflight) {
-      results[pending.index] = await pending.promise
-    }
-
-    return { translations: results, fromCacheCount }
   }
 
   private async translateChunkWithFallback(
     input: BatchTranslateInput,
     chunk: readonly TranslateItem[],
+    signal: AbortSignal,
   ): Promise<string[]> {
     const gate = this.selectGate(input.engine)
-    const controller = this.cancelScopes.register(input.scopeKey)
     try {
       const timeoutMs = computeBatchTimeoutMs(chunk, input.engine)
-      return await gate.run(controller.signal, () =>
+      return await gate.run(signal, () =>
         this.callEngine({
           engine: input.engine,
           items: chunk,
           sourceLang: input.sourceLang,
           targetLang: input.targetLang,
-          signal: controller.signal,
+          signal,
           timeoutMs,
         }),
       )
@@ -415,27 +517,20 @@ export class TranslationQueue {
       // Split mismatched batch down to individual items cleanly
       const out: string[] = []
       for (const item of chunk) {
-        const subController = this.cancelScopes.register(input.scopeKey)
-        try {
-          const singleTimeout = computeBatchTimeoutMs([item], input.engine)
-          const singleRes = await gate.run(subController.signal, () =>
-            this.callEngine({
-              engine: input.engine,
-              items: [item],
-              sourceLang: input.sourceLang,
-              targetLang: input.targetLang,
-              signal: subController.signal,
-              timeoutMs: singleTimeout,
-            }),
-          )
-          out.push(singleRes[0] ?? "")
-        } finally {
-          this.cancelScopes.release(input.scopeKey, subController)
-        }
+        const singleTimeout = computeBatchTimeoutMs([item], input.engine)
+        const singleRes = await gate.run(signal, () =>
+          this.callEngine({
+            engine: input.engine,
+            items: [item],
+            sourceLang: input.sourceLang,
+            targetLang: input.targetLang,
+            signal,
+            timeoutMs: singleTimeout,
+          }),
+        )
+        out.push(singleRes[0] ?? "")
       }
       return out
-    } finally {
-      this.cancelScopes.release(input.scopeKey, controller)
     }
   }
 }

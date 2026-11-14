@@ -1,10 +1,18 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
   DEFAULT_SETTINGS,
   isLocalOpenAIEndpoint,
   parseStoredSettings,
   resolveActiveEngineConfig,
 } from "@/shared/config"
+import {
+  addStorageChangeListener,
+  queryActiveTab,
+  sendRuntimeMessage,
+  sendTabMessage,
+  storageGet,
+  storageSet,
+} from "@/shared/ext"
 import { RuntimeErrorResponseSchema, RuntimeMessageSchema } from "@/shared/schema"
 
 describe("config and boundary schema validation", () => {
@@ -75,5 +83,96 @@ describe("config and boundary schema validation", () => {
       RuntimeErrorResponseSchema.safeParse({ ok: false, error: "Receiving end does not exist" })
         .success,
     ).toBe(true)
+  })
+
+  it("calls WebExtension browser.* APIs without trailing callback and uses callbacks on chrome.*", async () => {
+    const browserCalls: Array<{ name: string; argCount: number }> = []
+    type StorageChangeFn = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      area: string,
+    ) => void
+    const changeListeners = new Set<StorageChangeFn>()
+
+    vi.stubGlobal("browser", {
+      storage: {
+        local: {
+          get: async (...args: unknown[]) => {
+            browserCalls.push({ name: "storage.get", argCount: args.length })
+            return { k: "v" }
+          },
+          set: async (...args: unknown[]) => {
+            browserCalls.push({ name: "storage.set", argCount: args.length })
+          },
+        },
+        onChanged: {
+          addListener: (fn: StorageChangeFn) => {
+            changeListeners.add(fn)
+          },
+          removeListener: (fn: StorageChangeFn) => {
+            changeListeners.delete(fn)
+          },
+        },
+      },
+      runtime: {
+        sendMessage: async (...args: unknown[]) => {
+          browserCalls.push({ name: "runtime.sendMessage", argCount: args.length })
+          return { ok: true }
+        },
+      },
+      tabs: {
+        sendMessage: async (...args: unknown[]) => {
+          browserCalls.push({ name: "tabs.sendMessage", argCount: args.length })
+          return { pong: true }
+        },
+        query: async (...args: unknown[]) => {
+          browserCalls.push({ name: "tabs.query", argCount: args.length })
+          return [{ id: 9 }]
+        },
+      },
+    })
+
+    try {
+      expect(await storageGet("k")).toBe("v")
+      await storageSet("k", "next")
+      expect(await sendRuntimeMessage({ type: "GET_SETTINGS" })).toEqual({ ok: true })
+      expect(await sendTabMessage(9, { type: "CMD_GET_PAGE_STATE" })).toEqual({ pong: true })
+      expect(await queryActiveTab()).toEqual({ id: 9 })
+
+      // Must pass standard Promise argument counts (no extra trailing callback argument)
+      expect(browserCalls).toEqual([
+        { name: "storage.get", argCount: 1 },
+        { name: "storage.set", argCount: 1 },
+        { name: "runtime.sendMessage", argCount: 1 },
+        { name: "tabs.sendMessage", argCount: 3 },
+        { name: "tabs.query", argCount: 1 },
+      ])
+
+      const received: unknown[] = []
+      const unlisten = addStorageChangeListener("k", (next) => received.push(next))
+      for (const fn of changeListeners) {
+        fn({ k: { newValue: "updated" } }, "local")
+        fn({ k: { newValue: "ignored" } }, "sync")
+      }
+      unlisten()
+      expect(changeListeners.size).toBe(0)
+      expect(received).toEqual(["updated"])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+
+    // Fallback chrome.* callback root must invoke callbacks and honor runtime.lastError
+    vi.stubGlobal("chrome", {
+      runtime: {
+        lastError: { message: "Chrome runtime failure" },
+        sendMessage: (_msg: unknown, cb: (res?: unknown) => void) => cb(undefined),
+      },
+    })
+    try {
+      await expect(sendRuntimeMessage({ type: "GET_SETTINGS" })).rejects.toThrow(
+        "Chrome runtime failure",
+      )
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

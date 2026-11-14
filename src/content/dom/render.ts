@@ -193,6 +193,26 @@ export class RenderManager {
     return { usedFallbackBilingual: true }
   }
 
+  private isSwapInContainer(entry: TrackedSwap, container: Element): boolean {
+    return (
+      entry.container === container ||
+      container.contains(entry.container) ||
+      entry.applied.slots.some((slot) => container.contains(slot.textNode))
+    )
+  }
+
+  getSwapNodesForContainer(container: Element): Text[] {
+    const nodes: Text[] = []
+    for (const entry of this.appliedSwaps) {
+      if (this.isSwapInContainer(entry, container)) {
+        for (const slot of entry.applied.slots) {
+          nodes.push(slot.textNode)
+        }
+      }
+    }
+    return nodes
+  }
+
   clearContainer(container: Element): void {
     const trackedWrappers = this.containerWrappers.get(container)
     if (trackedWrappers) {
@@ -224,11 +244,7 @@ export class RenderManager {
 
     for (let i = this.appliedSwaps.length - 1; i >= 0; i -= 1) {
       const entry = this.appliedSwaps[i]!
-      if (
-        entry.container === container ||
-        container.contains(entry.container) ||
-        entry.applied.slots.some((slot) => container.contains(slot.textNode))
-      ) {
+      if (this.isSwapInContainer(entry, container)) {
         restoreSwapPlan(entry.applied)
         this.appliedSwaps.splice(i, 1)
       }

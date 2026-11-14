@@ -5,6 +5,7 @@ import { extractInlineAtomPayload } from "@/content/dom/atoms"
 import { ClampManager } from "@/content/dom/clamp"
 import { BILINGUAL_WRAPPER_CLASS, createStyleCache, DYNAMIC_SKIP_ATTR } from "@/content/dom/filter"
 import {
+  DynamicDomObserver,
   HiddenRegionObserver,
   MAX_REPEAT_TRANSLATIONS,
   StableWindowTracker,
@@ -414,6 +415,39 @@ describe("render manager bilingual mount and clean revert", () => {
     } finally {
       vi.useRealTimers()
       vi.unstubAllGlobals()
+    }
+  })
+
+  it("ignores internal characterData writes from swap updates while detecting external edits", async () => {
+    vi.useFakeTimers()
+    try {
+      document.body.innerHTML = `<main><p id="swap-p">Original text</p></main>`
+      const main = document.querySelector("main")!
+      const p = document.getElementById("swap-p")!
+      const textNode = p.firstChild as Text
+
+      const triggered: Element[][] = []
+      const tracker = new StableWindowTracker()
+      const observer = new DynamicDomObserver(tracker, (els) => {
+        triggered.push(els)
+      })
+      observer.observe([main])
+
+      // Synchronous swap write wrapped in withIgnoredCharacterData must not emit any dynamic update
+      observer.withIgnoredCharacterData([textNode], () => {
+        textNode.nodeValue = "已翻译文本"
+      })
+      await vi.advanceTimersByTimeAsync(150)
+      expect(triggered).toHaveLength(0)
+
+      // Real external characterData change without ignore wrapper must still be observed
+      textNode.nodeValue = "External update from site script"
+      await vi.advanceTimersByTimeAsync(100)
+      expect(triggered).toEqual([[p]])
+
+      observer.disconnect()
+    } finally {
+      vi.useRealTimers()
     }
   })
 })
