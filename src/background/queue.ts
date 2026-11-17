@@ -1,6 +1,7 @@
 import { isLocalOpenAIEndpoint } from "@/shared/config"
 import type {
   EngineConfig,
+  ProxyErrorKind,
   TranslateBatchResponse,
   TranslateItem,
 } from "@/shared/schema"
@@ -90,7 +91,7 @@ export class CancelScopeManager {
 
 export class DispatchGate {
   private activeCount = 0
-  private lastDispatchAt = 0
+  private nextAllowedAt = 0
   private readonly waiters: Array<() => void> = []
 
   constructor(
@@ -114,6 +115,10 @@ export class DispatchGate {
 
     while (this.activeCount >= this.maxConcurrent) {
       await new Promise<void>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(new ProxyFetchError("aborted", "Translation request was cancelled", undefined, false))
+          return
+        }
         const onAbort = () => {
           const idx = this.waiters.indexOf(wake)
           if (idx >= 0) this.waiters.splice(idx, 1)
@@ -121,6 +126,14 @@ export class DispatchGate {
         }
         const wake = () => {
           signal.removeEventListener("abort", onAbort)
+          if (signal.aborted) {
+            const next = this.waiters.shift()
+            if (next) next()
+            reject(
+              new ProxyFetchError("aborted", "Translation request was cancelled", undefined, false),
+            )
+            return
+          }
           resolve()
         }
         signal.addEventListener("abort", onAbort, { once: true })
@@ -128,14 +141,21 @@ export class DispatchGate {
       })
     }
 
-    const elapsed = Date.now() - this.lastDispatchAt
-    if (elapsed < this.minIntervalMs) {
-      const waitMs = this.minIntervalMs - elapsed
-      await delayAbortable(waitMs, signal)
-    }
-
+    // Reserve concurrency slot and staggered dispatch window atomically before awaiting interval
     this.activeCount += 1
-    this.lastDispatchAt = Date.now()
+    const now = Date.now()
+    const scheduledAt = Math.max(now, this.nextAllowedAt)
+    this.nextAllowedAt = scheduledAt + this.minIntervalMs
+    const waitMs = scheduledAt - now
+
+    if (waitMs > 0) {
+      try {
+        await delayAbortable(waitMs, signal)
+      } catch (err) {
+        this.release()
+        throw err
+      }
+    }
   }
 
   private release(): void {
@@ -435,21 +455,19 @@ export class TranslationQueue {
       })
 
       const runOwnerWork = async (): Promise<void> => {
-        const settledKeys = new Set<string>()
-        try {
-          for (const plan of chunkPlans) {
-            if (
-              plan.chunkController.signal.aborted ||
-              plan.slice.every((item) => item.entry.waiters.size === 0)
-            ) {
-              for (const item of plan.slice) {
-                settledKeys.add(item.entry.cacheKey)
-                this.inflightSingle.delete(item.entry.cacheKey)
-                item.entry.reject(createAbortError())
-              }
-              continue
+        for (const plan of chunkPlans) {
+          if (
+            plan.chunkController.signal.aborted ||
+            plan.slice.every((item) => item.entry.waiters.size === 0)
+          ) {
+            for (const item of plan.slice) {
+              this.inflightSingle.delete(item.entry.cacheKey)
+              item.entry.reject(createAbortError())
             }
+            continue
+          }
 
+          try {
             const translatedChunk = await this.translateChunkWithFallback(
               input,
               plan.chunk,
@@ -463,17 +481,15 @@ export class TranslationQueue {
               if (input.enableCache && translated.length > 0) {
                 await this.cache.set(target.miss.cacheKey, input.host, translated)
               }
-              settledKeys.add(target.entry.cacheKey)
               this.inflightSingle.delete(target.entry.cacheKey)
               target.entry.resolve(translated)
             }
-          }
-        } catch (err) {
-          for (const item of remaining) {
-            if (settledKeys.has(item.entry.cacheKey)) continue
-            settledKeys.add(item.entry.cacheKey)
-            this.inflightSingle.delete(item.entry.cacheKey)
-            item.entry.reject(err)
+          } catch (err) {
+            // Isolate failure/abort to this chunk's entries so subsequent chunks with active waiters continue
+            for (const item of plan.slice) {
+              this.inflightSingle.delete(item.entry.cacheKey)
+              item.entry.reject(err)
+            }
           }
         }
       }
@@ -552,11 +568,16 @@ export async function executeTranslateBatchResponse(
       fromCacheCount: res.fromCacheCount,
     }
   } catch (err) {
-    const aborted = err instanceof ProxyFetchError && err.kind === "aborted"
+    const isProxyErr = err instanceof ProxyFetchError
+    const aborted = isProxyErr && err.kind === "aborted"
+    const errorKind: ProxyErrorKind = isProxyErr ? err.kind : "other"
+    const retryable = isProxyErr ? err.retryable : err instanceof BatchCountMismatchError
     return {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
       aborted,
+      retryable,
+      errorKind,
     }
   }
 }

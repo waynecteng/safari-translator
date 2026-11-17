@@ -51,6 +51,18 @@ function buildFallbackSnapshot(host = ""): PageSessionSnapshot {
   }
 }
 
+function buildConfiguredFallbackSnapshot(
+  tabUrl: string | undefined,
+  settings: Pick<AppSettings, "displayMode" | "mainContentOnly">,
+): PageSessionSnapshot {
+  return {
+    ...buildFallbackSnapshot(safeExtractHost(tabUrl)),
+    displayMode: settings.displayMode,
+    mainContentOnly: settings.mainContentOnly,
+    skippedReason: tabUrl && !isTranslatableUrl(tabUrl) ? "restricted-page" : null,
+  }
+}
+
 async function queryTabSnapshot(tabId: number): Promise<PageSessionSnapshot | null> {
   try {
     const raw = await sendTabMessage<unknown>(tabId, { type: "CMD_GET_PAGE_STATE" })
@@ -160,13 +172,7 @@ export async function handleMessage(
         await updateTabBadge(tab.id, snapshot)
         return snapshot
       }
-      const host = safeExtractHost(tab.url)
-      return {
-        ...buildFallbackSnapshot(host),
-        displayMode: settings.displayMode,
-        mainContentOnly: settings.mainContentOnly,
-        skippedReason: tab.url && !isTranslatableUrl(tab.url) ? "restricted-page" : null,
-      } satisfies PageSessionSnapshot
+      return buildConfiguredFallbackSnapshot(tab.url, settings)
     }
     case "UI_TOGGLE_ACTIVE_TAB": {
       const tab = await queryActiveTab()
@@ -198,7 +204,7 @@ export async function handleMessage(
       } catch {
         // Tab may not have content script loaded (e.g. blank tab)
       }
-      return { ...buildFallbackSnapshot(safeExtractHost(tab.url)), displayMode: message.mode }
+      return buildConfiguredFallbackSnapshot(tab.url, next)
     }
     case "UI_SET_MAIN_CONTENT_ONLY": {
       const settings = await loadSettings()
@@ -217,10 +223,7 @@ export async function handleMessage(
       } catch {
         // Ignore restricted tabs
       }
-      return {
-        ...buildFallbackSnapshot(safeExtractHost(tab.url)),
-        mainContentOnly: message.mainContentOnly,
-      }
+      return buildConfiguredFallbackSnapshot(tab.url, next)
     }
     case "UI_SET_ACTIVE_ENGINE": {
       const settings = await loadSettings()
@@ -239,11 +242,7 @@ export async function handleMessage(
       } catch {
         // Ignore restricted or unloaded tabs
       }
-      return {
-        ...buildFallbackSnapshot(safeExtractHost(tab.url)),
-        displayMode: settings.displayMode,
-        mainContentOnly: settings.mainContentOnly,
-      }
+      return buildConfiguredFallbackSnapshot(tab.url, next)
     }
     case "UI_TEST_ENGINE": {
       return executeEngineTest({

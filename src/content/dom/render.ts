@@ -1,9 +1,12 @@
-import type { DisplayMode } from "@/shared/schema"
+import contentShadowCss from "../style.css?raw"
 import { restoreInlineAtoms, type ExtractedUnitPayload } from "./atoms"
-import { ClampManager } from "./clamp"
+import {
+  ClampManager,
+  type ClampInspectionPlan,
+  type ClampUnlockCandidate,
+} from "./clamp"
 import { BILINGUAL_WRAPPER_CLASS, TRANSLATED_ATTR, type StyleCache } from "./filter"
 import {
-  applySwapPlan,
   extractFallbackBilingualInput,
   restoreSwapPlan,
   type AppliedSwap,
@@ -11,6 +14,7 @@ import {
 import type { TranslationUnit } from "./traversal"
 
 const FLOAT_WRAP_ATTR = "data-st-float-wrap"
+const SHADOW_CSS_ATTR = "data-st-shadow-css"
 const LARGE_FLOAT_MIN_PX = 120
 
 interface TrackedSwap {
@@ -18,31 +22,54 @@ interface TrackedSwap {
   applied: AppliedSwap
 }
 
+export interface PrecomputedBilingualLayout {
+  clampPlan: ClampInspectionPlan
+  floatWrap: boolean
+}
+
 export class DOMBatcher {
   private pending: Array<() => void> = []
   private scheduled = false
+  private rafId: number | null = null
+  private timerId: ReturnType<typeof setTimeout> | null = null
+
+  constructor(private readonly onAfterFlush?: () => void) {}
 
   enqueue(task: () => void): void {
     this.pending.push(task)
     if (!this.scheduled) {
       this.scheduled = true
-      const schedule = globalThis.requestAnimationFrame ?? ((cb: () => void) => setTimeout(cb, 0))
-      schedule(() => this.flush())
+      if (typeof globalThis.requestAnimationFrame === "function") {
+        this.rafId = globalThis.requestAnimationFrame(() => this.flush())
+      } else {
+        this.timerId = setTimeout(() => this.flush(), 0)
+      }
     }
   }
 
   flush(): void {
     this.scheduled = false
+    this.rafId = null
+    this.timerId = null
     const tasks = this.pending
     this.pending = []
     for (const task of tasks) {
       task()
     }
+    this.onAfterFlush?.()
   }
 
   clear(): void {
     this.pending = []
     this.scheduled = false
+    if (this.rafId !== null && typeof globalThis.cancelAnimationFrame === "function") {
+      globalThis.cancelAnimationFrame(this.rafId)
+    }
+    if (this.timerId !== null) {
+      clearTimeout(this.timerId)
+    }
+    this.rafId = null
+    this.timerId = null
   }
 }
 
@@ -72,10 +99,61 @@ export class RenderManager {
   private readonly appliedSwaps: TrackedSwap[] = []
   private readonly clampManager = new ClampManager()
   private readonly markedContainers = new Set<Element>()
-  private committedAnchors = new WeakSet<Node>()
+  private readonly activeContainers = new Set<Element>()
+  private readonly pendingPostRenderChecks: Element[] = []
+  private styledShadowRoots = new WeakSet<ShadowRoot>()
+  private readonly shadowStyleElements = new Set<HTMLStyleElement>()
+  private commitEpoch = 0
+  private nextCommitId = 1
+  private anchorVersions = new WeakMap<Node, number>()
   private containerAnchors = new WeakMap<Element, Set<ChildNode>>()
   private containerWrappers = new WeakMap<Element, Set<HTMLElement>>()
-  private readonly batcher = new DOMBatcher()
+  private readonly batcher = new DOMBatcher(() => this.flushPostRenderOverflows())
+
+  hasActiveChanges(): boolean {
+    return (
+      this.wrappers.size > 0 ||
+      this.appliedSwaps.length > 0 ||
+      this.clampManager.trackedCount > 0 ||
+      this.activeContainers.size > 0
+    )
+  }
+
+  private flushPostRenderOverflows(): void {
+    if (this.pendingPostRenderChecks.length === 0) return
+    const roots = Array.from(new Set(this.pendingPostRenderChecks))
+    this.pendingPostRenderChecks.length = 0
+    // Read all newly rendered container heights first, then write unlock styles in one pass
+    const targets: ClampUnlockCandidate[] = []
+    for (const el of roots) {
+      if (!el.isConnected) continue
+      targets.push(...this.clampManager.collectOverflowUnlockTargets(el))
+    }
+    if (targets.length > 0) {
+      this.clampManager.applyOverflowUnlockTargets(targets)
+    }
+  }
+
+  private ensureShadowStylesForNode(node: Node): void {
+    if (!contentShadowCss.trim()) return
+    const root = typeof node.getRootNode === "function" ? node.getRootNode() : null
+    if (typeof ShadowRoot === "undefined" || !(root instanceof ShadowRoot)) return
+    if (this.styledShadowRoots.has(root)) return
+    this.styledShadowRoots.add(root)
+
+    const existing = root.querySelector(`style[${SHADOW_CSS_ATTR}="true"]`)
+    if (existing instanceof HTMLStyleElement) {
+      this.shadowStyleElements.add(existing)
+      return
+    }
+
+    const styleEl = document.createElement("style")
+    styleEl.setAttribute(SHADOW_CSS_ATTR, "true")
+    styleEl.setAttribute("data-st-ignore", "true")
+    styleEl.textContent = contentShadowCss
+    root.insertBefore(styleEl, root.firstChild)
+    this.shadowStyleElements.add(styleEl)
+  }
 
   private hasLargeSiblingFloat(container: Element, styleCache: StyleCache): boolean {
     let sibling = container.previousElementSibling
@@ -92,21 +170,40 @@ export class RenderManager {
     return false
   }
 
+  /** Pure read helper to pre-inspect clamp and float layout across an entire batch before style writes. */
+  precomputeBilingualLayout(
+    unit: TranslationUnit,
+    styleCache: StyleCache,
+  ): PrecomputedBilingualLayout {
+    const clampPlan = this.clampManager.inspect(unit.container, {
+      compactLineHeightPadding: !unit.isInlineContainer,
+    })
+    const shouldRenderInline = unit.isInlineContainer || clampPlan.kind === "unreleasable"
+    const floatWrap = !shouldRenderInline && this.hasLargeSiblingFloat(unit.container, styleCache)
+    return { clampPlan, floatWrap }
+  }
+
   commitBilingual(options: {
     unit: TranslationUnit
     translatedText: string
     payload: ExtractedUnitPayload
     styleCache: StyleCache
+    precomputedLayout?: PrecomputedBilingualLayout | undefined
   }): boolean {
-    const { unit, translatedText, payload, styleCache } = options
+    const { unit, translatedText, payload, styleCache, precomputedLayout } = options
     if (!unit.container.isConnected) return false
     if (
-      this.committedAnchors.has(unit.anchorNode) ||
+      this.anchorVersions.has(unit.anchorNode) ||
       hasAttachedBilingualWrapper(unit.anchorNode, unit.container)
     ) {
       return false
     }
-    this.committedAnchors.add(unit.anchorNode)
+
+    const commitId = this.nextCommitId++
+    const epoch = this.commitEpoch
+    this.anchorVersions.set(unit.anchorNode, commitId)
+    this.activeContainers.add(unit.container)
+
     let anchors = this.containerAnchors.get(unit.container)
     if (!anchors) {
       anchors = new Set()
@@ -115,15 +212,17 @@ export class RenderManager {
     anchors.add(unit.anchorNode)
 
     const restoreOutcome = restoreInlineAtoms(translatedText, payload)
-    const clampStatus = this.clampManager.inspectAndUnlock(unit.container, {
-      compactLineHeightPadding: !unit.isInlineContainer,
-    })
+    const layout = precomputedLayout ?? this.precomputeBilingualLayout(unit, styleCache)
+    const clampStatus = this.clampManager.applyPlan(layout.clampPlan)
     const shouldRenderInline = unit.isInlineContainer || clampStatus.kind === "unreleasable"
-    const floatWrap = !shouldRenderInline && this.hasLargeSiblingFloat(unit.container, styleCache)
+    const floatWrap = layout.floatWrap
 
     this.batcher.enqueue(() => {
-      if (!unit.container.isConnected || !this.committedAnchors.has(unit.anchorNode)) return
+      if (this.commitEpoch !== epoch) return
+      if (!unit.container.isConnected) return
+      if (this.anchorVersions.get(unit.anchorNode) !== commitId) return
       if (hasAttachedBilingualWrapper(unit.anchorNode, unit.container)) return
+
       const wrapper = document.createElement("span")
       wrapper.className = BILINGUAL_WRAPPER_CLASS
       wrapper.setAttribute(TRANSLATED_ATTR, "1")
@@ -147,13 +246,16 @@ export class RenderManager {
       }
 
       const anchor = unit.anchorNode
+      const mountTarget = anchor.isConnected && anchor.parentNode ? anchor : unit.container
+      this.ensureShadowStylesForNode(mountTarget)
+
       if (anchor.isConnected && anchor.parentNode) {
         anchor.parentNode.insertBefore(wrapper, anchor.nextSibling)
       } else {
         unit.container.appendChild(wrapper)
       }
       if (clampStatus.kind !== "unreleasable") {
-        this.clampManager.unlockOverflowAfterRender(wrapper.parentElement ?? unit.container)
+        this.pendingPostRenderChecks.push(wrapper.parentElement ?? unit.container)
       }
 
       this.wrappers.add(wrapper)
@@ -181,6 +283,7 @@ export class RenderManager {
       this.appliedSwaps.push({ container: options.unit.container, applied: res.applied })
       options.unit.container.setAttribute(TRANSLATED_ATTR, "1")
       this.markedContainers.add(options.unit.container)
+      this.activeContainers.add(options.unit.container)
       return { usedFallbackBilingual: false }
     }
 
@@ -218,14 +321,45 @@ export class RenderManager {
     return nodes
   }
 
-  clearContainer(container: Element): void {
-    const trackedWrappers = this.containerWrappers.get(container)
-    if (trackedWrappers) {
-      for (const wrapper of trackedWrappers) {
-        wrapper.remove()
-        this.wrappers.delete(wrapper)
+  /**
+   * Clears wrappers, anchors, and swaps for `container` AND any nested child containers
+   * inside it, returning every affected container so `PageTranslatorSession` releases their
+   * `claimedNodes` and length caches in lockstep.
+   */
+  clearContainer(container: Element): Element[] {
+    const affected = new Set<Element>([container])
+    for (const el of this.activeContainers) {
+      if (el === container || container.contains(el)) {
+        affected.add(el)
       }
-      this.containerWrappers.delete(container)
+    }
+    for (const el of this.markedContainers) {
+      if (el === container || container.contains(el)) {
+        affected.add(el)
+      }
+    }
+
+    for (const target of affected) {
+      const trackedWrappers = this.containerWrappers.get(target)
+      if (trackedWrappers) {
+        for (const wrapper of trackedWrappers) {
+          wrapper.remove()
+          this.wrappers.delete(wrapper)
+        }
+        this.containerWrappers.delete(target)
+      }
+
+      const anchors = this.containerAnchors.get(target)
+      if (anchors) {
+        for (const anchor of anchors) {
+          this.anchorVersions.delete(anchor)
+        }
+        this.containerAnchors.delete(target)
+      }
+
+      target.removeAttribute(TRANSLATED_ATTR)
+      this.markedContainers.delete(target)
+      this.activeContainers.delete(target)
     }
 
     for (const wrapper of Array.from(this.wrappers)) {
@@ -239,33 +373,33 @@ export class RenderManager {
       orphanWrapper.remove()
     }
 
-    const anchors = this.containerAnchors.get(container)
-    if (anchors) {
-      for (const anchor of anchors) {
-        this.committedAnchors.delete(anchor)
-      }
-      this.containerAnchors.delete(container)
-    }
-
     for (let i = this.appliedSwaps.length - 1; i >= 0; i -= 1) {
       const entry = this.appliedSwaps[i]!
       if (this.isSwapInContainer(entry, container)) {
+        affected.add(entry.container)
         restoreSwapPlan(entry.applied)
         this.appliedSwaps.splice(i, 1)
       }
     }
 
-    container.removeAttribute(TRANSLATED_ATTR)
-    this.markedContainers.delete(container)
+    return Array.from(affected)
   }
 
-  revertAll(_mode?: DisplayMode): void {
+  revertAll(): void {
+    this.commitEpoch += 1
+    this.pendingPostRenderChecks.length = 0
     this.batcher.clear()
 
     for (const wrapper of this.wrappers) {
       wrapper.remove()
     }
     this.wrappers.clear()
+
+    for (const styleEl of this.shadowStyleElements) {
+      styleEl.remove()
+    }
+    this.shadowStyleElements.clear()
+    this.styledShadowRoots = new WeakSet<ShadowRoot>()
 
     for (let i = this.appliedSwaps.length - 1; i >= 0; i -= 1) {
       restoreSwapPlan(this.appliedSwaps[i]!.applied)
@@ -278,7 +412,8 @@ export class RenderManager {
       el.removeAttribute(TRANSLATED_ATTR)
     }
     this.markedContainers.clear()
-    this.committedAnchors = new WeakSet<Node>()
+    this.activeContainers.clear()
+    this.anchorVersions = new WeakMap<Node, number>()
     this.containerAnchors = new WeakMap<Element, Set<ChildNode>>()
     this.containerWrappers = new WeakMap<Element, Set<HTMLElement>>()
   }

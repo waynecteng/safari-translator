@@ -6,6 +6,10 @@ import { BatchCountMismatchError } from "./google"
 const BATCH_SEPARATOR = "\n\n%%\n\n"
 const BATCH_SPLIT_RE = /(?:^|\r?\n)[ \t]*%%[ \t]*(?=\r?\n|$)/
 const THINK_BLOCK_RE = /<think>[\s\S]*?<\/think>/gi
+const THINK_ORPHAN_CLOSE_RE = /^[\s\S]*?<\/think>/i
+const THINK_UNCLOSED_TAIL_RE = /<think>[\s\S]*$/i
+const FENCE_OPEN_RE = /^```[a-z0-9_-]*[ \t]*\r?\n?/i
+const FENCE_CLOSE_RE = /\r?\n?```[ \t]*$/i
 
 const OpenAIChoiceSchema = z.object({
   message: z.object({
@@ -51,24 +55,55 @@ function buildSystemPrompt(options: {
   sourceLang: string
   targetLang: string
   isBatch: boolean
-  isHtml: boolean
+  hasHtml: boolean
+  hasTextPlaceholders: boolean
+  hasPreserveLineBreaks: boolean
 }): string {
-  const formatRule = options.isHtml
-    ? "Preserve every HTML tag and its attributes verbatim; only translate visible prose inside or between tags."
-    : "Preserve every placeholder token formatted like {{0}}, {{1}}, etc. verbatim and do not wrap the output in markdown."
+  const formatRules: string[] = []
+  if (options.hasHtml) {
+    formatRules.push(
+      "Preserve every HTML tag and its attributes verbatim; only translate visible prose inside or between tags.",
+    )
+  }
+  if (!options.hasHtml || options.hasTextPlaceholders) {
+    formatRules.push(
+      "Preserve every placeholder token formatted like {{0}}, {{1}}, etc. verbatim and do not wrap the output in markdown.",
+    )
+  }
+  if (options.hasPreserveLineBreaks) {
+    formatRules.push("Preserve internal line breaks (\\n) and leading line indentation.")
+  }
   const batchRule = options.isBatch
     ? "You will receive multiple segments separated strictly by a line containing %%. Return ONLY the translated segments separated by %% on its own line in the exact same order and count."
     : "Return ONLY the translated text with zero explanations or preamble."
   const sourceDesc = options.sourceLang === "auto" ? "the detected source language" : options.sourceLang
-  return `You are a precise translation engine translating from ${sourceDesc} into ${options.targetLang}. ${formatRule} ${batchRule}`
+  return `You are a precise translation engine translating from ${sourceDesc} into ${options.targetLang}. ${formatRules.join(" ")} ${batchRule}`
 }
 
-function stripThinkingAndFences(raw: string): string {
-  return raw
+function stripThinkingAndFences(raw: string, preserveLeadingSpaces = false): string {
+  const withoutThink = raw
     .replace(THINK_BLOCK_RE, "")
-    .replace(/^```(?:html|text|markdown)?\s*\n?/i, "")
-    .replace(/\n?```$/i, "")
-    .trim()
+    .replace(THINK_ORPHAN_CLOSE_RE, "")
+    .replace(THINK_UNCLOSED_TAIL_RE, "")
+  const trimmedOuterLines = withoutThink.replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, "")
+  const unfenced = trimmedOuterLines
+    .replace(FENCE_OPEN_RE, "")
+    .replace(FENCE_CLOSE_RE, "")
+  return preserveLeadingSpaces
+    ? unfenced.replace(/^\r?\n+|\r?\n+$/g, "")
+    : unfenced.trim()
+}
+
+function finalizeTranslatedSegment(item: TranslateItem, rawPart: string): string {
+  if (!item.preserveLineBreaks || item.format === "html") {
+    return rawPart.trim()
+  }
+  const clean = rawPart.replace(/^\r?\n+|\r?\n+$/g, "").replace(/[ \t]+$/gm, "")
+  const leadIndent = /^[ \t]+/.exec(item.text)?.[0] ?? ""
+  if (leadIndent && !/^[ \t]/.test(clean)) {
+    return `${leadIndent}${clean}`
+  }
+  return clean
 }
 
 export async function translateWithOpenAI(options: {
@@ -82,7 +117,11 @@ export async function translateWithOpenAI(options: {
   if (options.items.length === 0) return []
 
   const isBatch = options.items.length > 1
-  const isHtml = options.items.some((it) => it.format === "html")
+  const hasHtml = options.items.some((it) => it.format === "html")
+  const hasTextPlaceholders = options.items.some(
+    (it) => it.format === "text" && /\{\{\d+\}\}/.test(it.text),
+  )
+  const hasPreserveLineBreaks = options.items.some((it) => it.preserveLineBreaks)
   const userContent = isBatch
     ? options.items.map((it) => it.text).join(BATCH_SEPARATOR)
     : options.items[0]!.text
@@ -91,7 +130,9 @@ export async function translateWithOpenAI(options: {
     sourceLang: options.sourceLang,
     targetLang: options.targetLang,
     isBatch,
-    isHtml,
+    hasHtml,
+    hasTextPlaceholders,
+    hasPreserveLineBreaks,
   })
 
   const { url, isOllamaNative } = buildEndpointUrl(options.config.baseUrl)
@@ -160,17 +201,17 @@ export async function translateWithOpenAI(options: {
   }
 
   const content = extractResponseText(rawJson, isOllamaNative)
-  const cleaned = stripThinkingAndFences(content)
+  const cleaned = stripThinkingAndFences(content, hasPreserveLineBreaks)
 
   if (!isBatch) {
-    return [cleaned]
+    return [finalizeTranslatedSegment(options.items[0]!, cleaned)]
   }
 
-  const parts = cleaned.split(BATCH_SPLIT_RE).map((part) => part.trim())
+  const parts = cleaned.split(BATCH_SPLIT_RE)
   if (parts.length !== options.items.length) {
     throw new BatchCountMismatchError(options.items.length, parts.length)
   }
-  return parts
+  return parts.map((part, idx) => finalizeTranslatedSegment(options.items[idx]!, part))
 }
 
 function extractResponseText(rawJson: unknown, isOllamaNative: boolean): string {

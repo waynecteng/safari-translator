@@ -10,13 +10,14 @@ import {
   buildStructuralSkipSet,
   createStyleCache,
   evaluateElement,
+  findHiddenAncestor,
   getPageSkipReason,
   isNonTranslatableText,
-  selectContentRoot,
   selectContentRoots,
 } from "@/content/dom/filter"
 import { extractInlineAtomPayload } from "@/content/dom/atoms"
 import { RenderManager } from "@/content/dom/render"
+import { buildSwapPlan } from "@/content/dom/swap"
 import { collectTranslationUnits, type TranslationUnit } from "@/content/dom/traversal"
 import { buildPrioritizedBatches, isUnchangedTranslation } from "@/content/index"
 
@@ -234,7 +235,7 @@ describe("page and element filter pipeline", () => {
       "allow",
     )
 
-    const selectedMain = selectContentRoot(document, true)
+    const selectedMain = selectContentRoots(document, true)[0]
     expect(selectedMain?.tagName).toBe("ARTICLE")
 
     const collected = await collectTranslationUnits({
@@ -828,6 +829,96 @@ describe("page and element filter pipeline", () => {
       const facetLiWrapper = facetLi.querySelector(`:scope > .${BILINGUAL_WRAPPER_CLASS}`)
       expect(facetLiWrapper?.textContent).toBe("合同挤奶工")
       expect(facetLiLink.nextElementSibling).toBe(facetLiWrapper)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("skips boolean and plaintext-only contenteditable editors, splits around block .notranslate, and styles open Shadow DOM", async () => {
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+
+    try {
+      document.body.innerHTML = `
+        <main id="mixed-root">
+          <div id="ce-empty" contenteditable="">Editable rich draft must stay untouched</div>
+          <div id="ce-plain" contenteditable="plaintext-only">Plaintext editor draft must stay untouched</div>
+          <div id="ce-false" contenteditable="false">Read-only banner inside contenteditable=false</div>
+          <div id="mixed-block">
+            Step 1: install dependencies
+            <pre id="block-notranslate" class="notranslate">const secretToken = "do-not-clone-or-upload";</pre>
+            Step 2: verify build output
+          </div>
+          <div id="hidden-shadow-wrap" style="display: none">
+            <span id="hidden-host"></span>
+          </div>
+          <span id="visible-host"></span>
+        </main>
+      `
+
+      const hiddenHost = document.getElementById("hidden-host")!
+      const hiddenShadow = hiddenHost.attachShadow({ mode: "open" })
+      const hiddenShadowP = document.createElement("p")
+      hiddenShadowP.textContent = "Hidden shadow paragraph"
+      hiddenShadow.appendChild(hiddenShadowP)
+
+      const visibleHost = document.getElementById("visible-host")!
+      const visibleShadow = visibleHost.attachShadow({ mode: "open" })
+      const visibleShadowP = document.createElement("p")
+      visibleShadowP.textContent = "Open shadow component paragraph"
+      visibleShadow.appendChild(visibleShadowP)
+
+      const rules = DEFAULT_SETTINGS.skipRules
+      const styleCache = createStyleCache()
+
+      expect(findHiddenAncestor(hiddenShadowP, styleCache)).toBe(
+        document.getElementById("hidden-shadow-wrap"),
+      )
+
+      const res = await collectTranslationUnits({
+        root: document.getElementById("mixed-root")!,
+        rules,
+        styleCache,
+      })
+
+      const texts = res.units.map((u) => u.nodes.map((n) => n.textContent ?? "").join("").trim())
+      expect(texts).not.toContain("Editable rich draft must stay untouched")
+      expect(texts).not.toContain("Plaintext editor draft must stay untouched")
+      expect(texts).toContain("Read-only banner inside contenteditable=false")
+      expect(texts).not.toContain("Hidden shadow paragraph")
+      expect(texts).toContain("Open shadow component paragraph")
+
+      // Block <pre class="notranslate"> splits adjacent runs instead of being absorbed as an InlineAtom
+      expect(texts).toContain("Step 1: install dependencies")
+      expect(texts).toContain("Step 2: verify build output")
+      for (const unit of res.units) {
+        const payload = extractInlineAtomPayload(unit.nodes, rules, styleCache)
+        expect(payload.atoms).toHaveLength(0)
+        expect(payload.requestText).not.toContain("secretToken")
+        const swap = buildSwapPlan(unit, rules, styleCache)
+        expect(swap.requestText).not.toContain("secretToken")
+      }
+
+      // Open Shadow DOM receives isolated .st-bilingual-wrapper styles and cleans them up on revertAll
+      const shadowUnit = res.units.find((u) => u.container === visibleShadowP)!
+      const renderManager = new RenderManager()
+      renderManager.commitBilingual({
+        unit: shadowUnit,
+        translatedText: "开放 Shadow 组件段落",
+        payload: extractInlineAtomPayload(shadowUnit.nodes, rules, styleCache),
+        styleCache,
+      })
+
+      expect(visibleShadow.querySelector('style[data-st-shadow-css="true"]')).not.toBeNull()
+      expect(visibleShadowP.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe(
+        "开放 Shadow 组件段落",
+      )
+
+      renderManager.revertAll()
+      expect(visibleShadow.querySelector('style[data-st-shadow-css="true"]')).toBeNull()
+      expect(visibleShadowP.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)).toBeNull()
     } finally {
       vi.unstubAllGlobals()
     }

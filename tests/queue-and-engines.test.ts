@@ -1,10 +1,19 @@
 import { describe, expect, it, vi } from "vitest"
 import { hashTranslationKey, TranslationCache } from "@/background/cache"
-import { BatchCountMismatchError, translateWithGoogle } from "@/background/engines/google"
+import {
+  BatchCountMismatchError,
+  decodeHtmlEntities,
+  translateWithGoogle,
+} from "@/background/engines/google"
 import { buildEndpointUrl, translateWithOpenAI } from "@/background/engines/openai"
 import { cycleDisplayModeOnTab, handleMessage, sendTabCommand } from "@/background/index"
 import { ProxyFetchError } from "@/background/proxy-fetch"
-import { CancelScopeManager, getBatchLimits, TranslationQueue } from "@/background/queue"
+import {
+  CancelScopeManager,
+  DispatchGate,
+  getBatchLimits,
+  TranslationQueue,
+} from "@/background/queue"
 import { resolveSubmissionProfile } from "@/content/index"
 import type { EngineConfig, TranslateItem } from "@/shared/schema"
 
@@ -726,6 +735,214 @@ describe("cache, dedup queue, and engine adapters", () => {
       await cycleDisplayModeOnTab(42, "https://github.com/morluto/rea")
       expect(injectedFiles).toEqual(["content.css", "content.js"])
       expect(setBadgeText).toHaveBeenCalledWith({ tabId: 42, text: "译" })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("enforces DispatchGate maxConcurrent=1 across interval sleeps and wakes queued waiters when an interval waiter aborts", async () => {
+    const gate = new DispatchGate(1, 50)
+    let active = 0
+    let maxActive = 0
+
+    // Run 1 finishes quickly (<50ms), then Run 2 and Run 3 arrive concurrently while interval window is still active
+    const c1 = new AbortController()
+    await gate.run(c1.signal, async () => {
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      await new Promise((r) => setTimeout(r, 5))
+      active -= 1
+    })
+
+    const c2 = new AbortController()
+    const c3 = new AbortController()
+    const [r2, r3] = await Promise.all([
+      gate.run(c2.signal, async () => {
+        active += 1
+        maxActive = Math.max(maxActive, active)
+        await new Promise((r) => setTimeout(r, 10))
+        active -= 1
+        return "r2"
+      }),
+      gate.run(c3.signal, async () => {
+        active += 1
+        maxActive = Math.max(maxActive, active)
+        await new Promise((r) => setTimeout(r, 10))
+        active -= 1
+        return "r3"
+      }),
+    ])
+    expect(maxActive).toBe(1)
+    expect([r2, r3]).toEqual(["r2", "r3"])
+
+    // Deadlock regression: waiterA is woken after fast task, then aborts during its 50ms interval sleep; waiterB MUST still wake and complete
+    const gate2 = new DispatchGate(1, 60)
+    const ca = new AbortController()
+    const cb = new AbortController()
+    const cc = new AbortController()
+
+    const p1 = gate2.run(ca.signal, async () => {
+      await new Promise((r) => setTimeout(r, 10))
+      return "done-1"
+    })
+    const pAbortDuringInterval = gate2.run(cb.signal, async () => "should-not-run")
+    const pQueuedBehind = gate2.run(cc.signal, async () => "done-3")
+
+    // p1 finishes at ~10ms, waking pAbortDuringInterval into its ~50ms delayAbortable; abort cb at 25ms
+    setTimeout(() => cb.abort(), 25)
+
+    await expect(p1).resolves.toBe("done-1")
+    await expect(pAbortDuringInterval).rejects.toMatchObject({ kind: "aborted" })
+    await expect(pQueuedBehind).resolves.toBe("done-3")
+  })
+
+  it("isolates multi-chunk cancellation so aborting chunk 1 never rejects independent scopes waiting on chunk 2", async () => {
+    const cache = new TranslationCache()
+    const queue = new TranslationQueue(cache, async ({ items, signal }) => {
+      return new Promise<string[]>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          resolve(items.map((it) => `ZH:${it.text}`))
+        }, 25)
+        signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer)
+            reject(new ProxyFetchError("aborted", "cancelled", undefined, false))
+          },
+          { once: true },
+        )
+      })
+    })
+
+    // 5 items with Google engine (maxItems=4) -> chunk 1 has k1..k4, chunk 2 has k5
+    const reqOwner = queue.translateBatch({
+      scopeKey: "s-multi-owner",
+      host: "example.com",
+      sourceLang: "en",
+      targetLang: "zh-CN",
+      engine: SAMPLE_ENGINE,
+      enableCache: false,
+      items: [
+        makeItem("k1", "One"),
+        makeItem("k2", "Two"),
+        makeItem("k3", "Three"),
+        makeItem("k4", "Four"),
+        makeItem("k5", "Five shared"),
+      ],
+    })
+
+    const reqSharedChunk2 = queue.translateBatch({
+      scopeKey: "s-chunk2-waiter",
+      host: "example.com",
+      sourceLang: "en",
+      targetLang: "zh-CN",
+      engine: SAMPLE_ENGINE,
+      enableCache: false,
+      items: [makeItem("k5", "Five shared")],
+    })
+
+    await new Promise((r) => setTimeout(r, 8))
+    // Cancel owner while chunk 1 is running -> chunk 1 aborts, chunk 2 MUST still resolve for s-chunk2-waiter
+    queue.cancelScopes.cancel("s-multi-owner")
+
+    await expect(reqOwner).rejects.toMatchObject({ kind: "aborted" })
+    await expect(reqSharedChunk2).resolves.toEqual({
+      translations: ["ZH:Five shared"],
+      fromCacheCount: 0,
+    })
+  })
+
+  it("handles OpenAI orphan </think>, preserveLineBreaks indentation, mixed format prompts, Google entities, and restricted tab snapshots", async () => {
+    // 1) Google entity decoding & safe code point bounds
+    expect(decodeHtmlEntities(" Safari &mdash; fast &rsquo;ok&ldquo; &hellip; ")).toBe(
+      " Safari — fast ’ok“ … ",
+    )
+    expect(decodeHtmlEntities("Out of range &#x110000; &#99999999; &#xd800;")).toBe(
+      "Out of range &#x110000; &#99999999; &#xd800;",
+    )
+
+    // 2) OpenAI orphan </think>, custom fence tag, mixed html + {{0}} prompt, and preserveLineBreaks indentation
+    const capturedPrompts: string[] = []
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        messages?: Array<{ role: string; content: string }>
+      }
+      capturedPrompts.push(body.messages?.[0]?.content ?? "")
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content:
+                  "prefilled chain without open tag\n</think>\n```plaintext\n<span data-st-s=\"0\">你好</span>\n\n%%\n\n  - 第一行 {{0}}\n    - 第二行\n```",
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      )
+    })
+
+    try {
+      const out = await translateWithOpenAI({
+        config: {
+          baseUrl: "https://api.example.com/v1",
+          apiKey: "sk-test",
+          model: "qwen3.5:9b",
+          temperature: 0.2,
+          disableThinking: true,
+        },
+        items: [
+          { key: "m1", text: '<span data-st-s="0">Hello</span>', format: "html", preserveLineBreaks: false },
+          {
+            key: "m2",
+            text: "  - First line {{0}}\n    - Second line",
+            format: "text",
+            preserveLineBreaks: true,
+          },
+        ],
+        sourceLang: "en",
+        targetLang: "zh-CN",
+      })
+      expect(capturedPrompts[0]).toContain("HTML tag")
+      expect(capturedPrompts[0]).toContain("{{0}}")
+      expect(capturedPrompts[0]).toContain("line breaks")
+      expect(out).toEqual(['<span data-st-s="0">你好</span>', "  - 第一行 {{0}}\n    - 第二行"])
+    } finally {
+      fetchSpy.mockRestore()
+    }
+
+    // 3) Restricted tab fallback snapshot keeps peer settings and restricted-page skip guard
+    const store: Record<string, unknown> = {}
+    vi.stubGlobal("browser", {
+      storage: {
+        local: {
+          get: async (k: string) => ({ [k]: store[k] }),
+          set: async (items: Record<string, unknown>) => Object.assign(store, items),
+        },
+      },
+      tabs: {
+        query: async () => [{ id: 5, url: "favorites://" }],
+        sendMessage: async () => {
+          throw new Error("Restricted page")
+        },
+      },
+    })
+
+    try {
+      await handleMessage(
+        { type: "UI_SET_ACTIVE_DISPLAY_MODE", mode: "translation-only" },
+        {} as chrome.runtime.MessageSender,
+      )
+      const snap = await handleMessage(
+        { type: "UI_SET_MAIN_CONTENT_ONLY", mainContentOnly: false },
+        {} as chrome.runtime.MessageSender,
+      )
+      expect(snap).toMatchObject({
+        displayMode: "translation-only",
+        mainContentOnly: false,
+        skippedReason: "restricted-page",
+      })
     } finally {
       vi.unstubAllGlobals()
     }

@@ -68,17 +68,29 @@ export class UserscriptSettingsStore {
   private settings: AppSettings = DEFAULT_SETTINGS
   private uiPrefs: UserscriptUiPrefs = DEFAULT_UI_PREFS
   private loaded = false
+  private settingsWriteSeq = 0
+  private uiPrefsWriteSeq = 0
   private readonly listeners = new Set<() => void>()
 
   constructor(private readonly gm: GmBridge) {}
 
+  isLoaded(): boolean {
+    return this.loaded
+  }
+
   async load(): Promise<{ settings: AppSettings; uiPrefs: UserscriptUiPrefs }> {
+    const startSettingsSeq = this.settingsWriteSeq
+    const startUiPrefsSeq = this.uiPrefsWriteSeq
     const [rawSettings, rawPrefs] = await Promise.all([
       readStorageValue(this.gm, STORAGE_SETTINGS_KEY),
       readStorageValue(this.gm, STORAGE_UI_PREFS_KEY),
     ])
-    this.settings = parseStoredSettings(rawSettings)
-    this.uiPrefs = parseStoredUiPrefs(rawPrefs)
+    if (this.settingsWriteSeq === startSettingsSeq) {
+      this.settings = parseStoredSettings(rawSettings)
+    }
+    if (this.uiPrefsWriteSeq === startUiPrefsSeq) {
+      this.uiPrefs = parseStoredUiPrefs(rawPrefs)
+    }
     this.loaded = true
     this.emit()
     return { settings: this.settings, uiPrefs: this.uiPrefs }
@@ -100,6 +112,7 @@ export class UserscriptSettingsStore {
   }
 
   async saveSettings(next: AppSettings): Promise<AppSettings> {
+    this.settingsWriteSeq += 1
     const validated = parseStoredSettings(next)
     this.settings = validated
     this.loaded = true
@@ -114,6 +127,7 @@ export class UserscriptSettingsStore {
   }
 
   async saveUiPrefs(partial: Partial<UserscriptUiPrefs>): Promise<UserscriptUiPrefs> {
+    this.uiPrefsWriteSeq += 1
     const next = parseStoredUiPrefs({ ...this.uiPrefs, ...partial })
     this.uiPrefs = next
     await writeStorageValue(this.gm, STORAGE_UI_PREFS_KEY, next)

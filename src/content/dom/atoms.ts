@@ -1,5 +1,5 @@
 import type { SkipRules } from "@/shared/schema"
-import { isInlineAtomElement } from "./filter"
+import { isInlineAtomElement, type StyleCache } from "./filter"
 import type { UnitNode } from "./traversal"
 
 // Object Replacement Character used only during single-pass extraction
@@ -31,13 +31,14 @@ function nextFreeAtomIndex(text: string): number {
   return max + 1
 }
 
-function isRenderableAtom(el: Element): boolean {
+export function isRenderableAtom(el: Element): boolean {
   return el.firstElementChild !== null || (el.textContent ?? "").trim() !== "" || el.tagName === "IMG"
 }
 
 export function extractInlineAtomPayload(
   nodes: readonly UnitNode[],
   rules: SkipRules,
+  styleCache?: StyleCache,
 ): ExtractedUnitPayload {
   const atoms: Element[] = []
 
@@ -46,7 +47,7 @@ export function extractInlineAtomPayload(
       return node.textContent ?? ""
     }
     const el = node as Element
-    if (isInlineAtomElement(el, rules)) {
+    if (isInlineAtomElement(el, rules, styleCache)) {
       if (!isRenderableAtom(el)) return ""
       atoms.push(el)
       return ATOM_SENTINEL
@@ -100,8 +101,18 @@ export function extractInlineAtomPayload(
 
 export function sanitizeAtomClone(source: Element): Element {
   const clone = source.cloneNode(true) as Element
-  for (const script of Array.from(clone.querySelectorAll("script, iframe, annotation, .katex-mathml"))) {
-    script.remove()
+  for (const unsafe of Array.from(
+    clone.querySelectorAll("script, style, iframe, object, embed, annotation, .katex-mathml"),
+  )) {
+    unsafe.remove()
+  }
+  for (const el of [clone, ...Array.from(clone.querySelectorAll("*"))]) {
+    for (const attr of Array.from(el.attributes)) {
+      const lower = attr.name.toLowerCase()
+      if (lower === "id" || lower.startsWith("on")) {
+        el.removeAttribute(attr.name)
+      }
+    }
   }
   return clone
 }

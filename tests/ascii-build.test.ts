@@ -2,7 +2,11 @@ import fs from "node:fs"
 import path from "node:path"
 import vm from "node:vm"
 import { describe, expect, it } from "vitest"
-import { assertPureAscii, escapeAllNonAsciiToUnicodeEscapes } from "../scripts/ascii-only"
+import {
+  assertPureAscii,
+  escapeAllNonAsciiToUnicodeEscapes,
+  escapeCssNonAscii,
+} from "../scripts/ascii-only"
 
 describe("Safari MV2 ASCII build safeguard", () => {
   it("escapes BMP and astral Unicode characters into valid pure-ASCII JS", () => {
@@ -15,9 +19,13 @@ describe("Safari MV2 ASCII build safeguard", () => {
 
     const fn = new Function(`${escaped} return msg;`)
     expect(fn()).toBe("中文提示 ✅ 与 ￼ 哨兵")
+
+    const cssEscaped = escapeCssNonAscii(`.badge::after { content: "译"; }`)
+    assertPureAscii(cssEscaped, "sample.css")
+    expect(cssEscaped).toContain("\\8bd1 ")
   })
 
-  it("verifies built dist scripts exist, are pure ASCII, and parse as classic scripts", () => {
+  it("verifies built dist scripts and stylesheets exist, are pure ASCII, and parse cleanly", () => {
     const distDir = path.resolve(import.meta.dirname, "../dist")
     expect(fs.existsSync(distDir)).toBe(true)
 
@@ -33,6 +41,12 @@ describe("Safari MV2 ASCII build safeguard", () => {
       expect(() => new vm.Script(code, { filename: rel })).not.toThrow()
     }
 
+    for (const cssRel of ["content.css"]) {
+      const fullCss = path.join(distDir, cssRel)
+      expect(fs.existsSync(fullCss)).toBe(true)
+      assertPureAscii(fs.readFileSync(fullCss, "utf8"), cssRel)
+    }
+
     const userscriptCode = fs.readFileSync(
       path.join(distDir, "userscript/safari-translator.user.js"),
       "utf8",
@@ -41,6 +55,7 @@ describe("Safari MV2 ASCII build safeguard", () => {
     expect(userscriptCode).toContain("// @inject-into        content")
     expect(userscriptCode).toContain("// @noframes")
     expect(userscriptCode).toContain("// @grant              GM.xmlHttpRequest")
+    expect(userscriptCode).toContain("// @grant              GM_addStyle")
     expect(userscriptCode).toContain("// ==/UserScript==")
   })
 })

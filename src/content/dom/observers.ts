@@ -24,7 +24,8 @@ interface StabilityRecord {
  * a circuit breaker after repeated churn to stop translation request loops.
  */
 export class StableWindowTracker {
-  private readonly records = new WeakMap<Element, StabilityRecord>()
+  private records = new WeakMap<Element, StabilityRecord>()
+  private readonly skippedElements = new Set<Element>()
 
   recordMutation(container: Element, currentLength: number, now = Date.now()): {
     allowNow: boolean
@@ -57,6 +58,7 @@ export class StableWindowTracker {
 
     if (prev.translationCount >= MAX_REPEAT_TRANSLATIONS) {
       container.setAttribute(DYNAMIC_SKIP_ATTR, "stable-window")
+      this.skippedElements.add(container)
       return { allowNow: false, deferUntilMs: 0, permanentlySkipped: true }
     }
 
@@ -91,6 +93,14 @@ export class StableWindowTracker {
       rec.lastLength = currentLength
     }
   }
+
+  reset(): void {
+    for (const el of this.skippedElements) {
+      el.removeAttribute(DYNAMIC_SKIP_ATTR)
+    }
+    this.skippedElements.clear()
+    this.records = new WeakMap<Element, StabilityRecord>()
+  }
 }
 
 /**
@@ -123,6 +133,7 @@ export class DynamicDomObserver {
   constructor(
     private readonly tracker: StableWindowTracker,
     private readonly onStableContainers: (containers: Element[]) => void,
+    private readonly shouldIgnoreElement?: ((el: Element) => boolean) | undefined,
   ) {}
 
   withIgnoredCharacterData<T>(nodes: Iterable<Node>, fn: () => T): T {
@@ -183,7 +194,8 @@ export class DynamicDomObserver {
         if (
           !targetEl ||
           targetEl.closest(`.${BILINGUAL_WRAPPER_CLASS}`) ||
-          targetEl.closest("[data-st-ignore]")
+          targetEl.closest("[data-st-ignore]") ||
+          this.shouldIgnoreElement?.(targetEl)
         ) {
           continue
         }
@@ -192,7 +204,8 @@ export class DynamicDomObserver {
             const addedEl = added as Element
             if (
               addedEl.classList.contains(BILINGUAL_WRAPPER_CLASS) ||
-              addedEl.hasAttribute("data-st-ignore")
+              addedEl.hasAttribute("data-st-ignore") ||
+              this.shouldIgnoreElement?.(addedEl)
             ) {
               continue
             }
@@ -240,7 +253,9 @@ export class DynamicDomObserver {
   }
 
   private flushBatch(): void {
-    const candidates = Array.from(this.pendingTargets).filter((el) => el.isConnected)
+    const candidates = Array.from(this.pendingTargets).filter(
+      (el) => el.isConnected && !this.shouldIgnoreElement?.(el),
+    )
     this.pendingTargets.clear()
 
     const readyNow: Element[] = []
@@ -277,7 +292,7 @@ export class DynamicDomObserver {
 
     const timer = setTimeout(() => {
       this.deferredTimers.delete(el)
-      if (!el.isConnected) return
+      if (!el.isConnected || this.shouldIgnoreElement?.(el)) return
       const now = Date.now()
       const len = measureContainerTextLength(el)
       const prevLen = this.lastSeenLength.get(el)

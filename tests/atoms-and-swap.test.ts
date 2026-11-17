@@ -80,6 +80,24 @@ describe("inline atoms extraction and audit", () => {
     expect(payload.atoms).toEqual([])
     expect(payload.requestText).toContain("npm test")
   })
+
+  it("strips id and inline on* event handler attributes from cloned atoms", () => {
+    const { unit } = buildUnit(
+      'Click <span class="notranslate" id="badge-1" onclick="evil()"><img id="logo-1" src="x.png" onload="track()" onerror="fail()"></span> now.',
+    )
+    const payload = extractInlineAtomPayload(unit.nodes, DEFAULT_SETTINGS.skipRules)
+    const restored = restoreInlineAtoms("现在点击 {{0}}。", payload)
+    expect(restored.ok).toBe(true)
+    if (restored.ok && restored.parts[1]?.kind === "atom") {
+      const clone = restored.parts[1].element
+      expect(clone.hasAttribute("id")).toBe(false)
+      expect(clone.hasAttribute("onclick")).toBe(false)
+      const img = clone.querySelector("img")!
+      expect(img.hasAttribute("id")).toBe(false)
+      expect(img.hasAttribute("onload")).toBe(false)
+      expect(img.hasAttribute("onerror")).toBe(false)
+    }
+  })
 })
 
 describe("in-place swap plan verification and revert", () => {
@@ -167,6 +185,90 @@ describe("in-place swap plan verification and revert", () => {
       )
       expect(broken.text).toBe("运行测试进行验证。")
       expect(broken.payload.atoms).toEqual([])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("rejects inverted slot order, swapped atoms, and stray outside prose so reordered translations fall back to bilingual", () => {
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+
+    try {
+      // 1) Inverted English -> Chinese slot order ("Documentation for Safari" -> s2 "Safari" + s1 " 的 " + s0 "文档")
+      const { p: linkP, unit: linkUnit } = buildUnit(
+        '<a href="/docs">Documentation</a> for <a href="/safari">Safari</a>',
+      )
+      document.body.innerHTML = ""
+      document.body.appendChild(linkP)
+      const linkPlan = buildSwapPlan(linkUnit, DEFAULT_SETTINGS.skipRules)
+      const invertedHtml =
+        '<span data-st-s="2">Safari</span><span data-st-s="1"> 的 </span><span data-st-s="0">文档</span>'
+
+      const invertedRes = applySwapPlan(linkPlan, invertedHtml)
+      expect(invertedRes).toEqual({ ok: false, reason: "reordered-slots" })
+      // Original English nodes remain untouched when rejected
+      expect(linkP.textContent).toBe("Documentation for Safari")
+
+      // RenderManager.commitSwap cleanly falls back to natural-order bilingual output instead of "文档 的 Safari"
+      const manager = new RenderManager()
+      const linkPayload = extractInlineAtomPayload(linkUnit.nodes, DEFAULT_SETTINGS.skipRules)
+      const fallbackOutcome = manager.commitSwap({
+        unit: linkUnit,
+        apply: () => applySwapPlan(linkPlan, invertedHtml),
+        fallbackPayload: linkPayload,
+        translatedFallbackText: invertedHtml,
+        styleCache: createStyleCache(),
+      })
+      expect(fallbackOutcome.usedFallbackBilingual).toBe(true)
+      expect(linkP.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe("Safari 的 文档")
+
+      // 2) Two inline atoms reordered in target language (`data-st-a="2"` before `data-st-a="1"`)
+      const { p: atomP, unit: atomUnit } = buildUnit(
+        "Copy <code>src.ts</code> into <code>dist.js</code>.",
+      )
+      document.body.appendChild(atomP)
+      const atomPlan = buildSwapPlan(atomUnit, DEFAULT_SETTINGS.skipRules)
+      expect(atomPlan.requestText).toContain('data-st-a="1"')
+      expect(atomPlan.requestText).toContain('data-st-a="2"')
+
+      const reorderedAtomsHtml =
+        '<span data-st-s="0">向 </span><code translate="no" data-st-a="2">dist.js</code><span data-st-s="1"> 拷入 </span><code translate="no" data-st-a="1">src.ts</code><span data-st-s="2">。</span>'
+      expect(applySwapPlan(atomPlan, reorderedAtomsHtml)).toEqual({
+        ok: false,
+        reason: "reordered-slots",
+      })
+
+      const atomPayload = extractInlineAtomPayload(atomUnit.nodes, DEFAULT_SETTINGS.skipRules)
+      const manager2 = new RenderManager()
+      manager2.commitSwap({
+        unit: atomUnit,
+        apply: () => applySwapPlan(atomPlan, reorderedAtomsHtml),
+        fallbackPayload: atomPayload,
+        translatedFallbackText: reorderedAtomsHtml,
+        styleCache: createStyleCache(),
+      })
+      // Fallback bilingual wrapper preserves reordered target-language atom identities (dist.js first, src.ts second)
+      expect(atomP.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe(
+        "向 dist.js 拷入 src.ts。",
+      )
+
+      // 3) Stray translated words outside [data-st-s] and hallucinated <script>/<style> blocks
+      const strayHtml =
+        '前置词 <span data-st-s="0">复制 </span><code translate="no" data-st-a="1">src.ts</code><span data-st-s="1"> 到 </span><code translate="no" data-st-a="2">dist.js</code><span data-st-s="2">。</span>'
+      expect(applySwapPlan(atomPlan, strayHtml)).toEqual({
+        ok: false,
+        reason: "reordered-slots",
+      })
+
+      const withHallucinatedScript =
+        '<span data-st-s="0">复制 <script>evil()</script><style>.x{}</style></span><code translate="no" data-st-a="1">src.ts</code><span data-st-s="1"> 到 </span><code translate="no" data-st-a="2">dist.js</code><span data-st-s="2">。</span>'
+      const cleanRes = applySwapPlan(atomPlan, withHallucinatedScript)
+      expect(cleanRes.ok).toBe(true)
+      expect(atomP.textContent).not.toContain("evil()")
+      expect(atomP.textContent).not.toContain(".x{}")
     } finally {
       vi.unstubAllGlobals()
     }

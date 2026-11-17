@@ -1,6 +1,6 @@
 import type { SkipRules } from "@/shared/schema"
-import type { ExtractedUnitPayload } from "./atoms"
-import { isInlineAtomElement } from "./filter"
+import { isRenderableAtom, type ExtractedUnitPayload } from "./atoms"
+import { isInlineAtomElement, type StyleCache } from "./filter"
 import type { TranslationUnit } from "./traversal"
 
 export interface SwapSlot {
@@ -9,9 +9,15 @@ export interface SwapSlot {
   originalValue: string
 }
 
+export type SwapSequenceToken =
+  | { kind: "slot"; index: number }
+  | { kind: "atom"; index: number }
+
 export interface SwapPlan {
   unitId: string
   slots: SwapSlot[]
+  atomCount?: number
+  expectedSequence?: readonly SwapSequenceToken[]
   requestText: string
   format: "html" | "text"
 }
@@ -49,10 +55,15 @@ function escapeHtml(text: string): string {
  * in `unit.nodes` (skipping text inside non-translatable `InlineAtom` subtrees)
  * so event listeners, links, and React/Vue component state stay intact.
  */
-export function buildSwapPlan(unit: TranslationUnit, rules: SkipRules): SwapPlan {
+export function buildSwapPlan(
+  unit: TranslationUnit,
+  rules: SkipRules,
+  styleCache?: StyleCache,
+): SwapPlan {
   const slots: SwapSlot[] = []
-  let hasAtoms = false
-  let htmlParts: string[] = []
+  const expectedSequence: SwapSequenceToken[] = []
+  let atomCount = 0
+  const htmlParts: string[] = []
 
   const collect = (node: Node): void => {
     if (node.nodeType === 3 /* TEXT_NODE */) {
@@ -64,15 +75,18 @@ export function buildSwapPlan(unit: TranslationUnit, rules: SkipRules): SwapPlan
       }
       const idx = slots.length
       slots.push({ index: idx, textNode, originalValue: value })
+      expectedSequence.push({ kind: "slot", index: idx })
       htmlParts.push(`<span data-st-s="${idx}">${escapeHtml(value)}</span>`)
       return
     }
     if (node.nodeType !== 1 /* ELEMENT_NODE */) return
     const el = node as Element
-    if (isInlineAtomElement(el, rules)) {
-      hasAtoms = true
+    if (isInlineAtomElement(el, rules, styleCache)) {
+      if (!isRenderableAtom(el)) return
+      atomCount += 1
+      expectedSequence.push({ kind: "atom", index: atomCount })
       const rawAtom = (el.textContent ?? "").trim()
-      htmlParts.push(`<code translate="no" data-st-a="1">${escapeHtml(rawAtom)}</code>`)
+      htmlParts.push(`<code translate="no" data-st-a="${atomCount}">${escapeHtml(rawAtom)}</code>`)
       return
     }
     for (const child of Array.from(el.childNodes)) {
@@ -85,10 +99,12 @@ export function buildSwapPlan(unit: TranslationUnit, rules: SkipRules): SwapPlan
   }
 
   // Fast plain-text path when a paragraph has a single text node and no inline atoms
-  if (slots.length === 1 && !hasAtoms) {
+  if (slots.length === 1 && atomCount === 0) {
     return {
       unitId: unit.id,
       slots,
+      atomCount: 0,
+      expectedSequence,
       requestText: slots[0]!.originalValue,
       format: "text",
     }
@@ -97,6 +113,8 @@ export function buildSwapPlan(unit: TranslationUnit, rules: SkipRules): SwapPlan
   return {
     unitId: unit.id,
     slots,
+    atomCount,
+    expectedSequence,
     requestText: htmlParts.join(""),
     format: "html",
   }
@@ -133,7 +151,12 @@ export function applySwapPlan(plan: SwapPlan, translatedOutput: string): SwapApp
     return { ok: false, reason: "malformed-html-output" }
   }
 
-  // Strip non-allowlisted hallucinated tags while preserving text content
+  // Remove non-prose executable/style blocks completely, then unwrap other hallucinated inline tags
+  for (const drop of Array.from(
+    container.querySelectorAll("script, style, noscript, template, iframe, object, embed"),
+  )) {
+    drop.remove()
+  }
   for (const el of Array.from(container.querySelectorAll("*"))) {
     if (el.hasAttribute("data-st-s") || el.hasAttribute("data-st-a")) continue
     if (!ALLOWED_INLINE_TAGS.has(el.tagName)) {
@@ -147,6 +170,7 @@ export function applySwapPlan(plan: SwapPlan, translatedOutput: string): SwapApp
 
   const slotNodes = Array.from(container.querySelectorAll("[data-st-s]"))
   const mapped = new Map<number, string>()
+  const slotOrder: number[] = []
 
   for (const node of slotNodes) {
     const rawIdx = node.getAttribute("data-st-s")
@@ -158,6 +182,7 @@ export function applySwapPlan(plan: SwapPlan, translatedOutput: string): SwapApp
     if (mapped.has(idx)) {
       return { ok: false, reason: `duplicate-slot-index:${idx}` }
     }
+    slotOrder.push(idx)
     mapped.set(idx, node.textContent ?? "")
   }
 
@@ -165,6 +190,62 @@ export function applySwapPlan(plan: SwapPlan, translatedOutput: string): SwapApp
     return {
       ok: false,
       reason: `slot-count-mismatch:expected=${plan.slots.length}:got=${mapped.size}`,
+    }
+  }
+
+  // Positional inversion & stray prose guard: slots and atoms must stay in monotonic DOM order
+  for (let i = 0; i < slotOrder.length; i += 1) {
+    if (slotOrder[i] !== i) {
+      return { ok: false, reason: "reordered-slots" }
+    }
+  }
+
+  const encounteredSequence: SwapSequenceToken[] = []
+  let hasStrayOutsideText = false
+
+  const inspectDomOrder = (node: Node, insideMarker: boolean): void => {
+    if (hasStrayOutsideText) return
+    if (node.nodeType === 3) {
+      if (!insideMarker && (node.nodeValue ?? "").trim().length > 0) {
+        hasStrayOutsideText = true
+      }
+      return
+    }
+    if (node.nodeType !== 1) return
+    const el = node as Element
+    if (el.hasAttribute("data-st-s")) {
+      const idx = Number.parseInt(el.getAttribute("data-st-s") ?? "-1", 10)
+      encounteredSequence.push({ kind: "slot", index: idx })
+      return
+    }
+    if (el.hasAttribute("data-st-a")) {
+      const idx = Number.parseInt(el.getAttribute("data-st-a") ?? "-1", 10)
+      encounteredSequence.push({ kind: "atom", index: idx })
+      return
+    }
+    for (const child of Array.from(el.childNodes)) {
+      inspectDomOrder(child, insideMarker)
+    }
+  }
+
+  for (const child of Array.from(container.childNodes)) {
+    inspectDomOrder(child, false)
+  }
+
+  if (hasStrayOutsideText) {
+    return { ok: false, reason: "reordered-slots" }
+  }
+
+  if (plan.expectedSequence) {
+    if (encounteredSequence.length !== plan.expectedSequence.length) {
+      return { ok: false, reason: "reordered-slots" }
+    }
+    for (let i = 0; i < plan.expectedSequence.length; i += 1) {
+      const exp = plan.expectedSequence[i]!
+      const got = encounteredSequence[i]!
+      if (exp.kind !== got.kind || exp.index !== got.index) {
+        return { ok: false, reason: "reordered-slots" }
+      }
     }
   }
 
@@ -218,8 +299,17 @@ export function extractFallbackBilingualInput(
 
   const atomNodes = Array.from(container.querySelectorAll("[data-st-a]"))
   if (payload.atoms.length > 0 && atomNodes.length === payload.atoms.length) {
+    const parsedOneBased = atomNodes.map((node) =>
+      Number.parseInt(node.getAttribute("data-st-a") ?? "-1", 10),
+    )
+    const uniqueIndices = new Set(parsedOneBased)
+    const hasValidOneBasedPermutation =
+      uniqueIndices.size === payload.atoms.length &&
+      parsedOneBased.every((idx) => Number.isFinite(idx) && idx >= 1 && idx <= payload.atoms.length)
+
     atomNodes.forEach((node, index) => {
-      node.replaceWith(doc.createTextNode(`{{${payload.baseIndex + index}}}`))
+      const offset = hasValidOneBasedPermutation ? parsedOneBased[index]! - 1 : index
+      node.replaceWith(doc.createTextNode(`{{${payload.baseIndex + offset}}}`))
     })
     return { text: (container.textContent ?? "").trim(), payload }
   }

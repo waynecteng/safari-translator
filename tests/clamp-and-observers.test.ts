@@ -161,7 +161,7 @@ describe("clamp relaxation and restoration", () => {
       expect(webkitBox.style.getPropertyValue("display")).toBe("block")
       expect(webkitBox.style.getPropertyValue("overflow")).toBe("visible")
 
-      renderManager.revertAll("bilingual")
+      renderManager.revertAll()
       expect(clipBox.style.getPropertyValue("height")).toBe("44px")
       expect(clipBox.style.getPropertyValue("overflow")).toBe("clip")
       expect(webkitBox.style.getPropertyValue("display")).toBe("-webkit-box")
@@ -430,7 +430,7 @@ describe("render manager bilingual mount and clean revert", () => {
     expect(wrapper?.querySelector("code")?.textContent).toBe("vitest")
     expect(box.style.getPropertyValue("max-height")).toBe("none")
 
-    manager.revertAll("bilingual")
+    manager.revertAll()
     expect(p.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)).toBeNull()
     expect(box.style.getPropertyValue("max-height")).toBe("36px")
 
@@ -537,7 +537,7 @@ describe("render manager bilingual mount and clean revert", () => {
       const wrappers = Array.from(p.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`))
       expect(wrappers.map((el) => el.textContent)).toEqual(["第一段", "第二段"])
 
-      manager.revertAll("bilingual")
+      manager.revertAll()
       expect(p.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)).toHaveLength(0)
     } finally {
       vi.unstubAllGlobals()
@@ -922,6 +922,375 @@ describe("render manager bilingual mount and clean revert", () => {
       expect(submittedBatches.some((b) => b.length === 1 && b[0] === "Second paragraph")).toBe(true)
 
       await session.revert()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("blocks dynamic mutations inside excluded ancestors (<pre><code>, contenteditable, .monaco-editor, translate=no)", async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+
+    const submittedTexts: string[] = []
+    vi.stubGlobal("chrome", {
+      runtime: {
+        sendMessage: (
+          message: { type: string; items?: Array<{ text: string }> },
+          cb?: (res: unknown) => void,
+        ) => {
+          if (message.type === "GET_SETTINGS") {
+            cb?.({ ...DEFAULT_SETTINGS, autoTranslateDynamic: true, mainContentOnly: false })
+          } else if (message.type === "TRANSLATE_BATCH") {
+            const texts = (message.items ?? []).map((it) => it.text)
+            submittedTexts.push(...texts)
+            cb?.({
+              ok: true,
+              translations: texts.map((t) => `ZH:${t}`),
+              fromCacheCount: 0,
+            })
+          } else {
+            cb?.({ ok: true })
+          }
+        },
+      },
+    })
+
+    try {
+      document.body.innerHTML = `
+        <main>
+          <p id="normal-p">Initial prose paragraph.</p>
+          <pre><code id="stream-code"></code></pre>
+          <div id="rich-editor" contenteditable="plaintext-only"></div>
+          <div class="monaco-editor" id="monaco"></div>
+          <div id="no-trans" translate="no"></div>
+        </main>
+      `
+      const session = new PageTranslatorSession()
+      await session.toggle()
+      await vi.advanceTimersByTimeAsync(30)
+      expect(submittedTexts).toEqual(["Initial prose paragraph."])
+
+      // Simulate streaming code tokens, user typing in contenteditable, Monaco line mount, and translate=no child mount
+      const codeSpan = document.createElement("span")
+      codeSpan.textContent = "Initialize connection pool before serving requests"
+      document.getElementById("stream-code")!.appendChild(codeSpan)
+
+      const draftP = document.createElement("p")
+      draftP.textContent = "User typing draft sentence inside plaintext-only editor"
+      document.getElementById("rich-editor")!.appendChild(draftP)
+
+      const monacoLine = document.createElement("div")
+      monacoLine.textContent = "export async function runPipeline() { return true }"
+      document.getElementById("monaco")!.appendChild(monacoLine)
+
+      const skippedChild = document.createElement("p")
+      skippedChild.textContent = "Protected widget sentence inside translate=no"
+      document.getElementById("no-trans")!.appendChild(skippedChild)
+
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(submittedTexts).toEqual(["Initial prose paragraph."])
+      expect(document.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)).toHaveLength(1)
+
+      await session.revert()
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("preserves translations on #hash anchor jumps while resetting on pushState or root unmount", async () => {
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+
+    vi.stubGlobal("chrome", {
+      storage: {
+        onChanged: {
+          addListener: () => undefined,
+          removeListener: () => undefined,
+        },
+      },
+      runtime: {
+        onMessage: {
+          addListener: () => undefined,
+          removeListener: () => undefined,
+        },
+        sendMessage: async (message: { type: string; items?: Array<{ text: string }> }) => {
+          if (message.type === "GET_SETTINGS") {
+            return { ...DEFAULT_SETTINGS, autoTranslateDynamic: true, mainContentOnly: true }
+          }
+          if (message.type === "TRANSLATE_BATCH") {
+            const texts = (message.items ?? []).map((it) => it.text)
+            return {
+              ok: true,
+              translations: texts.map((t) => `ZH:${t}`),
+              fromCacheCount: 0,
+            }
+          }
+          return { ok: true }
+        },
+      },
+    })
+
+    const origHref = window.location.href
+    try {
+      window.history.replaceState(null, "", "/docs/guide")
+      document.body.innerHTML = `
+        <main>
+          <article id="doc-art">
+            <p>${"Comprehensive documentation guide paragraph for Safari WebKit extensions. ".repeat(3)}</p>
+          </article>
+        </main>
+      `
+      const session = new PageTranslatorSession()
+      const unbind = (await import("@/content/session")).bindSessionNavigationLifecycle(session)
+      try {
+        await session.toggle()
+        await new Promise((r) => setTimeout(r, 30))
+        expect(session.getSnapshot().status).toBe("translated")
+        expect(document.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)).toHaveLength(1)
+
+        // Clicking TOC #anchor fires popstate/hashchange -> MUST NOT wipe page translations
+        window.history.pushState(null, "", "/docs/guide#installation")
+        window.dispatchEvent(new PopStateEvent("popstate"))
+        await new Promise((r) => setTimeout(r, 20))
+        expect(session.getSnapshot().status).toBe("translated")
+        expect(document.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)).toHaveLength(1)
+
+        // Real SPA route navigation via history.pushState -> MUST revert and reset status to idle
+        window.history.pushState(null, "", "/docs/api-reference")
+        await new Promise((r) => setTimeout(r, 30))
+        expect(session.getSnapshot().status).toBe("idle")
+        expect(document.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)).toHaveLength(0)
+
+        // Translate again, then unmount <article> without calling isolated-world pushState -> root guard resets to idle
+        await session.toggle()
+        await new Promise((r) => setTimeout(r, 30))
+        expect(session.getSnapshot().status).toBe("translated")
+        document.getElementById("doc-art")!.remove()
+        const nextArt = document.createElement("article")
+        nextArt.innerHTML = `<p>${"Fresh SPA page article content after main-world swap. ".repeat(3)}</p>`
+        document.querySelector("main")!.appendChild(nextArt)
+        await new Promise((r) => setTimeout(r, 30))
+        expect(session.getSnapshot().status).toBe("idle")
+      } finally {
+        unbind()
+      }
+    } finally {
+      window.history.replaceState(null, "", origHref)
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("keeps nested child translations alive on parent dynamic append and prevents stale background-tab rAF overwrites", async () => {
+    vi.useFakeTimers()
+    const rafQueue: FrameRequestCallback[] = []
+    let holdRaf = false
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      if (holdRaf) {
+        rafQueue.push(cb)
+        return rafQueue.length
+      }
+      cb(0)
+      return 1
+    })
+
+    vi.stubGlobal("chrome", {
+      runtime: {
+        sendMessage: (
+          message: { type: string; items?: Array<{ text: string }> },
+          cb?: (res: unknown) => void,
+        ) => {
+          if (message.type === "GET_SETTINGS") {
+            cb?.({ ...DEFAULT_SETTINGS, autoTranslateDynamic: true, mainContentOnly: false })
+          } else if (message.type === "TRANSLATE_BATCH") {
+            const texts = (message.items ?? []).map((it) => it.text)
+            cb?.({
+              ok: true,
+              translations: texts.map((t) => `ZH:${t}`),
+              fromCacheCount: 0,
+            })
+          } else {
+            cb?.({ ok: true })
+          }
+        },
+      },
+    })
+
+    try {
+      // Part 1: Nested <li> dynamic append must NOT orphan existing child translations
+      document.body.innerHTML = `
+        <ul id="tree">
+          <li id="parent-li">
+            Parent task overview
+            <ul id="sublist">
+              <li id="child-1">First subtask item</li>
+            </ul>
+          </li>
+        </ul>
+      `
+      const session = new PageTranslatorSession()
+      await session.toggle()
+      await vi.advanceTimersByTimeAsync(40)
+
+      const child1 = document.getElementById("child-1")!
+      expect(child1.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe(
+        "ZH:First subtask item",
+      )
+
+      const child2 = document.createElement("li")
+      child2.id = "child-2"
+      child2.textContent = "Second subtask item"
+      document.getElementById("sublist")!.appendChild(child2)
+
+      await vi.advanceTimersByTimeAsync(1300)
+      expect(child1.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe(
+        "ZH:First subtask item",
+      )
+      expect(child2.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe(
+        "ZH:Second subtask item",
+      )
+      await session.revert()
+
+      // Part 2: Paused background-tab rAF must discard superseded commit on same Text node
+      holdRaf = true
+      document.body.innerHTML = `<p id="bg-stream">Partial sentence</p>`
+      const bgP = document.getElementById("bg-stream")!
+      const textNode = bgP.firstChild as Text
+      const rm = new RenderManager()
+      const styles = createStyleCache()
+
+      const makeUnit = (): TranslationUnit => ({
+        id: "u-bg",
+        container: bgP,
+        nodes: [textNode],
+        isInlineContainer: false,
+        preserveLineBreaks: false,
+        anchorNode: textNode,
+      })
+
+      rm.commitBilingual({
+        unit: makeUnit(),
+        translatedText: "半截旧译文",
+        payload: extractInlineAtomPayload([textNode], DEFAULT_SETTINGS.skipRules),
+        styleCache: styles,
+      })
+      expect(rafQueue).toHaveLength(1)
+
+      // Stream finishes in background before rAF fires -> clearContainer + re-commit on same Text node
+      textNode.nodeValue = "Partial sentence now complete."
+      rm.clearContainer(bgP)
+      rm.commitBilingual({
+        unit: makeUnit(),
+        translatedText: "完整新译文。",
+        payload: extractInlineAtomPayload([textNode], DEFAULT_SETTINGS.skipRules),
+        styleCache: styles,
+      })
+
+      while (rafQueue.length > 0) {
+        rafQueue.shift()!(0)
+      }
+      expect(
+        Array.from(bgP.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)).map((el) => el.textContent),
+      ).toEqual(["完整新译文。"])
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("reverts partial translations on toggle() from error state, skips split storm on HTTP 400, and clears dynamic-skip on revert", async () => {
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+
+    let batchCallCount = 0
+    let failMode: "partial-500" | "http-400" = "http-400"
+
+    const session = new PageTranslatorSession({
+      sendMessage: async <T = unknown>(msg: RuntimeMessage): Promise<T> => {
+        if (msg.type === "GET_SETTINGS") {
+          return { ...DEFAULT_SETTINGS, autoTranslateDynamic: false, mainContentOnly: false } as T
+        }
+        if (msg.type === "TRANSLATE_BATCH") {
+          batchCallCount += 1
+          if (failMode === "http-400") {
+            return {
+              ok: false,
+              error: "HTTP 400 Bad Request: invalid model parameter",
+              aborted: false,
+              retryable: false,
+              errorKind: "http",
+            } as T
+          }
+          if (batchCallCount === 1) {
+            return {
+              ok: true,
+              translations: msg.items.map((it) => `ZH:${it.text}`),
+              fromCacheCount: 0,
+            } as T
+          }
+          return {
+            ok: false,
+            error: "Network error: connection dropped mid-page",
+            aborted: false,
+            retryable: true,
+            errorKind: "network",
+          } as T
+        }
+        return { ok: true } as T
+      },
+    })
+
+    try {
+      // 1) Non-retryable HTTP 400 fails in exactly 1 request without 120ms retry or 4x single-item split
+      document.body.innerHTML = `
+        <main>
+          <p>First paragraph</p>
+          <p>Second paragraph</p>
+          <p>Third paragraph</p>
+        </main>
+      `
+      await session.toggle()
+      await new Promise((r) => setTimeout(r, 40))
+      expect(batchCallCount).toBe(1)
+      expect(session.getSnapshot().status).toBe("error")
+
+      // 2) Partial translation followed by fatal error -> toggle() reverts rendered paragraphs cleanly
+      failMode = "partial-500"
+      batchCallCount = 0
+      document.body.innerHTML = `
+        <main>
+          <p>Paragraph 1</p><p>Paragraph 2</p><p>Paragraph 3</p><p>Paragraph 4</p>
+          <p>Paragraph 5</p><p>Paragraph 6</p>
+        </main>
+      `
+      await session.toggle()
+      await new Promise((r) => setTimeout(r, 60))
+      expect(session.getSnapshot().status).toBe("error")
+      expect(session.getSnapshot().translatedCount).toBe(4)
+      expect(document.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)).toHaveLength(4)
+
+      const revertedSnap = await session.toggle()
+      expect(revertedSnap.status).toBe("idle")
+      expect(document.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)).toHaveLength(0)
+
+      // 3) StableWindowTracker.reset() clears data-st-dynamic-skip attribute
+      const tracker = new StableWindowTracker()
+      const noisy = document.querySelector("p")!
+      for (let i = 0; i < MAX_REPEAT_TRANSLATIONS; i += 1) {
+        tracker.markTranslated(noisy)
+      }
+      tracker.recordMutation(noisy, 20, 1000)
+      tracker.recordMutation(noisy, 25, 2000)
+      expect(noisy.hasAttribute(DYNAMIC_SKIP_ATTR)).toBe(true)
+      tracker.reset()
+      expect(noisy.hasAttribute(DYNAMIC_SKIP_ATTR)).toBe(false)
     } finally {
       vi.unstubAllGlobals()
     }

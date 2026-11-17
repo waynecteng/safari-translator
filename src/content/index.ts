@@ -1,17 +1,22 @@
 import "./style.css"
-import { registerRuntimeMessageHandler } from "@/shared/ext"
+import { STORAGE_SETTINGS_KEY } from "@/shared/config"
+import { addStorageChangeListener, registerRuntimeMessageHandler } from "@/shared/ext"
 import type { RuntimeMessage } from "@/shared/schema"
 import {
+  bindSessionNavigationLifecycle,
   buildPrioritizedBatches,
   isUnchangedTranslation,
+  normalizeRouteIdentity,
   PageTranslatorSession,
   resolveSubmissionProfile,
   type SessionTransport,
 } from "./session"
 
 export {
+  bindSessionNavigationLifecycle,
   buildPrioritizedBatches,
   isUnchangedTranslation,
+  normalizeRouteIdentity,
   PageTranslatorSession,
   resolveSubmissionProfile,
   type SessionTransport,
@@ -64,28 +69,18 @@ export function bootstrapContent(): (() => void) | undefined {
     }
   })
 
-  const onPageHide = (): void => {
-    void session.revert()
-  }
-  const onPopState = (): void => {
-    session.handleRouteChange(globalThis.location?.href ?? "")
-  }
-  const onTurboLoad = (): void => {
-    session.handleRouteChange(globalThis.location?.href ?? "")
-  }
-
-  window.addEventListener("pagehide", onPageHide)
-  window.addEventListener("popstate", onPopState)
-  document.addEventListener("turbo:load", onTurboLoad)
+  const unlistenStorage = addStorageChangeListener(STORAGE_SETTINGS_KEY, () => {
+    session.onSettingsUpdated()
+  })
+  const unbindNavigation = bindSessionNavigationLifecycle(session)
 
   const cleanup = (): void => {
     if (Reflect.get(globalThis, BOOTSTRAP_CLEANUP_KEY) === cleanup) {
       Reflect.deleteProperty(globalThis, BOOTSTRAP_CLEANUP_KEY)
     }
     runSafely(unlistenMessages)
-    runSafely(() => window.removeEventListener("pagehide", onPageHide))
-    runSafely(() => window.removeEventListener("popstate", onPopState))
-    runSafely(() => document.removeEventListener("turbo:load", onTurboLoad))
+    runSafely(unlistenStorage)
+    runSafely(unbindNavigation)
     runSafely(() => session.dispose())
   }
 

@@ -1,11 +1,16 @@
 import { TranslationCache } from "@/background/cache"
+import { setProxyJsonTransport } from "@/background/proxy-fetch"
 import {
   executeEngineTest,
   executeTranslateBatchResponse,
   TranslationQueue,
 } from "@/background/queue"
 import contentCss from "@/content/style.css?raw"
-import { PageTranslatorSession, type SessionTransport } from "@/content/session"
+import {
+  bindSessionNavigationLifecycle,
+  PageTranslatorSession,
+  type SessionTransport,
+} from "@/content/session"
 import { resolveActiveEngineConfig } from "@/shared/config"
 import type { AppSettings, DisplayMode, RuntimeMessage } from "@/shared/schema"
 import { injectPageContentCss, resolveGmBridge, type GmBridge } from "./gm-api"
@@ -50,6 +55,8 @@ export function bootstrapUserscript(
   const store = new UserscriptSettingsStore(gm)
 
   let ui: MountedUserscriptUi | null = null
+  let disposed = false
+  let pendingPanelToggle = false
 
   const transport: SessionTransport = {
     onSnapshotChange: (snapshot) => {
@@ -85,62 +92,67 @@ export function bootstrapUserscript(
 
   const session = new PageTranslatorSession(transport)
 
-  ui = mountUserscriptUi({
-    store,
-    actions: {
-      getSnapshot: () => session.getSnapshot(),
-      toggleTranslate: () => session.toggle(),
-      setDisplayMode: (mode: DisplayMode) => session.setDisplayMode(mode),
-      setMainContentOnly: (mainContentOnly: boolean) =>
-        session.setMainContentOnly(mainContentOnly),
-      setEngine: () => session.setEngine(),
-      testEngine: (settings: AppSettings) =>
-        executeEngineTest({
-          engine: resolveActiveEngineConfig(settings),
-          sampleText: DEFAULT_TEST_SAMPLE,
-          sourceLang: settings.sourceLang,
-          targetLang: settings.targetLang,
-        }),
-      getCacheStats: () => cache.getStats(),
-      clearCache: async () => {
-        await cache.clear()
-        return cache.getStats()
-      },
-    },
+  const unsubStore = store.subscribe(() => {
+    session.onSettingsUpdated()
   })
 
-  void store.load()
+  // Load persisted UI preferences & settings BEFORE mounting the floating capsule so
+  // capsuleHidden:true never flashes on screen and custom topPx renders on frame 1.
+  void store.load().then(() => {
+    if (disposed) return
+    ui = mountUserscriptUi({
+      store,
+      actions: {
+        getSnapshot: () => session.getSnapshot(),
+        toggleTranslate: () => session.toggle(),
+        setDisplayMode: (mode: DisplayMode) => session.setDisplayMode(mode),
+        setMainContentOnly: (mainContentOnly: boolean) =>
+          session.setMainContentOnly(mainContentOnly),
+        setEngine: () => session.setEngine(),
+        testEngine: (settings: AppSettings) =>
+          executeEngineTest({
+            engine: resolveActiveEngineConfig(settings),
+            sampleText: DEFAULT_TEST_SAMPLE,
+            sourceLang: settings.sourceLang,
+            targetLang: settings.targetLang,
+          }),
+        getCacheStats: () => cache.getStats(),
+        clearCache: async () => {
+          await cache.clear()
+          return cache.getStats()
+        },
+      },
+    })
+    if (pendingPanelToggle) {
+      pendingPanelToggle = false
+      ui.togglePanel()
+    }
+  })
 
   gm.registerMenuCommand?.("翻译 / 还原当前页面 (Alt+T)", () => {
     void session.toggle()
   })
   gm.registerMenuCommand?.("打开翻译控制台 (Alt+P)", () => {
-    ui?.togglePanel()
+    if (ui) {
+      ui.togglePanel()
+    } else {
+      pendingPanelToggle = !pendingPanelToggle
+    }
   })
 
-  const onPageHide = (): void => {
-    void session.revert()
-  }
-  const onPopState = (): void => {
-    session.handleRouteChange(globalThis.location?.href ?? "")
-  }
-  const onTurboLoad = (): void => {
-    session.handleRouteChange(globalThis.location?.href ?? "")
-  }
-
-  window.addEventListener("pagehide", onPageHide)
-  window.addEventListener("popstate", onPopState)
-  document.addEventListener("turbo:load", onTurboLoad)
+  const unbindNavigation = bindSessionNavigationLifecycle(session)
 
   const cleanup = (): void => {
+    disposed = true
     if (Reflect.get(globalThis, CLEANUP_GLOBAL_KEY) === cleanup) {
       Reflect.deleteProperty(globalThis, CLEANUP_GLOBAL_KEY)
     }
-    runSafely(() => window.removeEventListener("pagehide", onPageHide))
-    runSafely(() => window.removeEventListener("popstate", onPopState))
-    runSafely(() => document.removeEventListener("turbo:load", onTurboLoad))
+    runSafely(unsubStore)
+    runSafely(unbindNavigation)
     runSafely(() => session.dispose())
     runSafely(() => ui?.destroy())
+    ui = null
+    setProxyJsonTransport(null)
   }
 
   Reflect.set(globalThis, CLEANUP_GLOBAL_KEY, cleanup)

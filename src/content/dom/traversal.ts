@@ -9,6 +9,7 @@ import {
   isInlineAtomElement,
   isNonTranslatableText,
   isStandaloneNumericBadge,
+  isWithinExcludedSubtree,
   type ElementFilterDecision,
   type StyleCache,
 } from "./filter"
@@ -84,10 +85,29 @@ export async function collectTranslationUnits(options: {
 }): Promise<TraversalResult> {
   const styleCache = options.styleCache ?? createStyleCache()
   const claimedNodes = options.claimedNodes ?? new WeakSet<Node>()
-  const structuralSkips = buildStructuralSkipSet(options.root)
   const units: TranslationUnit[] = []
   const hiddenCandidates: Element[] = []
+  if (isWithinExcludedSubtree(options.root, options.rules)) {
+    return { units, hiddenCandidates }
+  }
+  const structuralSkips = buildStructuralSkipSet(options.root)
+  const visitedShadowRoots = new WeakSet<ShadowRoot>()
   let sliceStart = performance.now()
+
+  const traverseOpenShadowRoot = async (host: Element): Promise<void> => {
+    const shadow = host.shadowRoot
+    if (!shadow || visitedShadowRoots.has(shadow)) return
+    visitedShadowRoots.add(shadow)
+    for (const shadowChild of Array.from(shadow.children)) {
+      if (options.shouldAbort?.()) return
+      const shadowDecision = evaluateElement(shadowChild, options.rules, styleCache)
+      if (shadowDecision.kind === "allow") {
+        await walkBlockContainer(shadowChild, toWalkOptions(shadowDecision))
+      } else if (shadowDecision.kind === "skip-hidden") {
+        hiddenCandidates.push(shadowChild)
+      }
+    }
+  }
 
   const walkBlockContainer = async (
     container: Element,
@@ -174,7 +194,7 @@ export async function collectTranslationUnits(options: {
         const sibDecision = evaluateElement(sibEl, options.rules, styleCache)
         if (sibDecision.kind === "skip-hidden") continue
         if (sibDecision.kind === "skip-permanent") {
-          return isInlineAtomElement(sibEl, options.rules)
+          return isInlineAtomElement(sibEl, options.rules, styleCache)
         }
         if (sibDecision.isBlock) return false
         if ((sibEl.textContent ?? "").trim().length > 0) return true
@@ -209,7 +229,10 @@ export async function collectTranslationUnits(options: {
             if (sibDecision.kind !== "allow" || sibDecision.isBlock || sibDecision.isVisualBox) {
               continue
             }
-            if (isInlineAtomElement(sib, options.rules) || (sib.textContent ?? "").trim().length > 0) {
+            if (
+              isInlineAtomElement(sib, options.rules, styleCache) ||
+              (sib.textContent ?? "").trim().length > 0
+            ) {
               unboxedInlineCount += 1
               soleUnboxedInlineChild = sib
               if (unboxedInlineCount >= 2) break
@@ -278,7 +301,7 @@ export async function collectTranslationUnits(options: {
           continue
         }
         if (decision.kind === "skip-permanent") {
-          if (isInlineAtomElement(childEl, options.rules)) {
+          if (isInlineAtomElement(childEl, options.rules, styleCache)) {
             currentRun.push(childEl)
             trailingCounterAnchor = null
           } else {
@@ -290,7 +313,7 @@ export async function collectTranslationUnits(options: {
         if (decision.isBlock) {
           flushRun()
           await walkBlockContainer(childEl, toWalkOptions(decision))
-        } else if (isInlineAtomElement(childEl, options.rules)) {
+        } else if (isInlineAtomElement(childEl, options.rules, styleCache)) {
           currentRun.push(childEl)
           trailingCounterAnchor = null
         } else if (
@@ -307,9 +330,13 @@ export async function collectTranslationUnits(options: {
           flushRun()
           await walkBlockContainer(childEl, toWalkOptions(decision))
         } else {
-          // Inline element (a, span, strong, em): inspect inside so inline block splits still work
+          // Inline element (a, span, strong, em, custom web component): inspect light DOM and any open shadowRoot
           const nextOuterTrailing = outerHasTrailingInline || hasTrailingSegmentContent(childNodes, idx)
           await inspectChildren(childEl, nextOuterTrailing)
+          if (childEl.shadowRoot) {
+            flushRun()
+            await traverseOpenShadowRoot(childEl)
+          }
         }
       }
     }
@@ -318,16 +345,7 @@ export async function collectTranslationUnits(options: {
     flushRun()
 
     // Traverse open Shadow DOM roots inside the element if present
-    if (container.shadowRoot) {
-      for (const shadowChild of Array.from(container.shadowRoot.children)) {
-        const shadowDecision = evaluateElement(shadowChild, options.rules, styleCache)
-        if (shadowDecision.kind === "allow") {
-          await walkBlockContainer(shadowChild, toWalkOptions(shadowDecision))
-        } else if (shadowDecision.kind === "skip-hidden") {
-          hiddenCandidates.push(shadowChild)
-        }
-      }
-    }
+    await traverseOpenShadowRoot(container)
   }
 
   const rootDecision = evaluateElement(options.root, options.rules, styleCache)

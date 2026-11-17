@@ -153,6 +153,9 @@ export const RuntimeMessageSchema = z.discriminatedUnion("type", [
 ])
 export type RuntimeMessage = z.infer<typeof RuntimeMessageSchema>
 
+export const ProxyErrorKindSchema = z.enum(["aborted", "timeout", "http", "network", "other"])
+export type ProxyErrorKind = z.infer<typeof ProxyErrorKindSchema>
+
 export const TranslateBatchResponseSchema = z.discriminatedUnion("ok", [
   z.object({
     ok: z.literal(true),
@@ -163,6 +166,8 @@ export const TranslateBatchResponseSchema = z.discriminatedUnion("ok", [
     ok: z.literal(false),
     error: z.string(),
     aborted: z.boolean(),
+    retryable: z.boolean().optional(),
+    errorKind: ProxyErrorKindSchema.optional(),
   }),
 ])
 export type TranslateBatchResponse = z.infer<typeof TranslateBatchResponseSchema>

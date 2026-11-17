@@ -1,7 +1,12 @@
 import "../shared/ui.css"
 import { render } from "preact"
-import { useEffect, useState } from "preact/hooks"
-import { DEFAULT_SETTINGS, parseStoredSettings } from "@/shared/config"
+import { useEffect, useRef, useState } from "preact/hooks"
+import {
+  DEFAULT_SETTINGS,
+  describeSkippedReason,
+  isSessionActiveOrRevertable,
+  parseStoredSettings,
+} from "@/shared/config"
 import { openOptionsPage, sendRuntimeMessage } from "@/shared/ext"
 import {
   PageSessionSnapshotSchema,
@@ -12,11 +17,12 @@ import {
   type PageSessionSnapshot,
 } from "@/shared/schema"
 
-function PopupApp() {
+export function PopupApp() {
   const [settings, setSettings] = useState<AppSettings | null>(null)
   const [snapshot, setSnapshot] = useState<PageSessionSnapshot | null>(null)
   const [busy, setBusy] = useState(false)
   const [uiError, setUiError] = useState<string | null>(null)
+  const actionEpochRef = useRef(0)
 
   useEffect(() => {
     void loadInitialState()
@@ -47,19 +53,23 @@ function PopupApp() {
   }
 
   async function loadInitialState(): Promise<void> {
+    const epochAtStart = actionEpochRef.current
     try {
       const [rawSettings, rawTabState] = await Promise.all([
         sendRuntimeMessage<unknown>({ type: "GET_SETTINGS" }),
         sendRuntimeMessage<unknown>({ type: "UI_GET_ACTIVE_TAB_STATE" }),
       ])
+      if (epochAtStart !== actionEpochRef.current) return
       setSettings(parseStoredSettings(rawSettings))
       applySnapshotResponse(rawTabState, false)
     } catch (err) {
+      if (epochAtStart !== actionEpochRef.current) return
       setUiError(err instanceof Error ? err.message : String(err))
     }
   }
 
   async function handleToggleTranslate(): Promise<void> {
+    actionEpochRef.current += 1
     setBusy(true)
     setUiError(null)
     try {
@@ -74,6 +84,7 @@ function PopupApp() {
 
   async function handleModeChange(mode: DisplayMode): Promise<void> {
     if (!settings) return
+    actionEpochRef.current += 1
     setSettings({ ...settings, displayMode: mode })
     try {
       const raw = await sendRuntimeMessage<unknown>({ type: "UI_SET_ACTIVE_DISPLAY_MODE", mode })
@@ -85,6 +96,7 @@ function PopupApp() {
 
   async function handleEngineChange(engine: EngineKind): Promise<void> {
     if (!settings) return
+    actionEpochRef.current += 1
     const next: AppSettings = { ...settings, activeEngine: engine }
     setSettings(next)
     setUiError(null)
@@ -98,6 +110,7 @@ function PopupApp() {
 
   async function handleMainContentToggle(): Promise<void> {
     if (!settings) return
+    actionEpochRef.current += 1
     const nextVal = !settings.mainContentOnly
     setSettings({ ...settings, mainContentOnly: nextVal })
     try {
@@ -111,7 +124,7 @@ function PopupApp() {
     }
   }
 
-  const active = snapshot?.status === "translated" || snapshot?.status === "translating"
+  const active = isSessionActiveOrRevertable(snapshot)
   const mode = snapshot?.displayMode ?? settings?.displayMode ?? "bilingual"
 
   return (
@@ -233,7 +246,7 @@ function PopupApp() {
         <span>仅翻译主体正文</span>
         <input
           type="checkbox"
-          checked={settings?.mainContentOnly ?? DEFAULT_SETTINGS.mainContentOnly}
+          checked={snapshot?.mainContentOnly ?? settings?.mainContentOnly ?? DEFAULT_SETTINGS.mainContentOnly}
           onChange={() => void handleMainContentToggle()}
         />
       </label>
@@ -255,7 +268,7 @@ function PopupApp() {
           {uiError ??
             snapshot?.lastError ??
             (snapshot?.skippedReason
-              ? `当前页面已保护跳过 (${snapshot.skippedReason})`
+              ? describeSkippedReason(snapshot.skippedReason)
               : snapshot?.status === "translating"
                 ? `正在翻译（已译 ${snapshot.translatedCount} 段，队列中 ${snapshot.pendingCount} 段）`
                 : `已翻译 ${snapshot?.translatedCount ?? 0} 段`)}
@@ -265,7 +278,9 @@ function PopupApp() {
   )
 }
 
-const mount = document.getElementById("app")
-if (mount) {
-  render(<PopupApp />, mount)
+if (typeof document !== "undefined") {
+  const mount = document.getElementById("app")
+  if (mount) {
+    render(<PopupApp />, mount)
+  }
 }

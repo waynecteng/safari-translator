@@ -261,12 +261,52 @@ describe("Userscript UI, Shadow DOM isolation, and translation flow", () => {
     await flushAsync(4)
     expect(document.body.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`).length).toBe(0)
 
-    // Shortcuts must NOT fire while focused inside an input inside Shadow DOM or page
-    const input = document.createElement("input")
-    document.body.appendChild(input)
-    input.focus()
-    input.dispatchEvent(
-      new KeyboardEvent("keydown", { altKey: true, code: "KeyT", key: "†", bubbles: true }),
+    // Shortcuts must NOT fire while focused inside an input inside Shadow DOM (retargeted event.target) or light DOM
+    const panelSettingsBtn = Array.from(shadow.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "设置",
+    )!
+    panelSettingsBtn.click()
+    await flushAsync(2)
+
+    const shadowInput = shadow.querySelector<HTMLInputElement>("input.st-input")!
+    expect(shadowInput).not.toBeNull()
+    shadowInput.focus()
+    shadowInput.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        altKey: true,
+        code: "KeyT",
+        key: "†",
+        bubbles: true,
+        composed: true,
+      }),
+    )
+    shadowInput.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        altKey: true,
+        code: "KeyP",
+        key: "π",
+        bubbles: true,
+        composed: true,
+      }),
+    )
+    await flushAsync(4)
+    expect(shadow.querySelector(".st-panel")).not.toBeNull()
+    expect(document.body.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`).length).toBe(0)
+
+    const webComp = document.createElement("div")
+    const webCompShadow = webComp.attachShadow({ mode: "open" })
+    const webCompInput = document.createElement("input")
+    webCompShadow.appendChild(webCompInput)
+    document.body.appendChild(webComp)
+    webCompInput.focus()
+    webCompInput.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        altKey: true,
+        code: "KeyT",
+        key: "†",
+        bubbles: true,
+        composed: true,
+      }),
     )
     await flushAsync(4)
     expect(document.body.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`).length).toBe(0)
@@ -366,5 +406,96 @@ describe("Userscript UI, Shadow DOM isolation, and translation flow", () => {
     const cleanup = Reflect.get(globalThis, "__stUserscriptCleanup")
     expect(typeof cleanup).toBe("function")
     teardown = cleanup as () => void
+  })
+
+  it("binds this on GM.xmlHttpRequest, never flashes hidden capsule on load, and unlocks CTA after removing disabledHost", async () => {
+    // 1) Verify resolveGmBridge preserves `this === GM` when calling GM.xmlHttpRequest
+    let observedThis: unknown = null
+    const gmObj = {
+      tag: "gm-host-instance",
+      xmlHttpRequest(this: unknown, details: Parameters<GmXmlHttpRequestFn>[0]) {
+        observedThis = this
+        queueMicrotask(() =>
+          details.onload?.({
+            status: 200,
+            statusText: "OK",
+            responseText: JSON.stringify([["已绑定上下文译文"], "en"]),
+          }),
+        )
+        return { abort: () => undefined }
+      },
+    }
+    vi.stubGlobal("GM", gmObj)
+    try {
+      const { resolveGmBridge } = await import("@/userscript/gm-api")
+      const resolved = resolveGmBridge()
+      expect(typeof resolved.xmlHttpRequest).toBe("function")
+      resolved.xmlHttpRequest!({ url: "https://example.com" })
+      expect(observedThis).toBe(gmObj)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+
+    // 2) capsuleHidden: true in storage must never render .st-capsule on startup
+    document.body.innerHTML = `<main><article><p>Paragraph on page with hidden capsule preference.</p></article></main>`
+    const { gm: hiddenGm, storage: hiddenStore } = createMemoryGmBridge((details) => {
+      queueMicrotask(() =>
+        details.onload?.({
+          status: 200,
+          statusText: "OK",
+          responseText: JSON.stringify([["译文内容"], "en"]),
+        }),
+      )
+      return { abort: () => undefined }
+    })
+    hiddenStore.set("safari_translator_userscript_ui_v1", { topPx: 240, capsuleHidden: true })
+    hiddenStore.set(STORAGE_SETTINGS_KEY, {
+      ...DEFAULT_SETTINGS,
+      skipRules: {
+        ...DEFAULT_SETTINGS.skipRules,
+        disabledHosts: [globalThis.location?.hostname || "localhost"],
+      },
+    })
+
+    teardown = bootstrapUserscript({ gm: hiddenGm, cache: new TranslationCache() })
+    // Neither immediately nor after storage load should .st-capsule appear
+    expect(document.getElementById("st-userscript-root")).toBeNull()
+    await flushAsync(3)
+    const shadow = document.getElementById("st-userscript-root")!.shadowRoot!
+    expect(shadow.querySelector(".st-capsule")).toBeNull()
+
+    // 3) Trigger skipped host via Alt+T, then remove disabledHosts in settings -> CTA unlocks immediately without reload
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", { altKey: true, code: "KeyT", bubbles: true }),
+    )
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", { altKey: true, code: "KeyP", bubbles: true }),
+    )
+    await flushAsync(4)
+
+    const ctaBefore = shadow.querySelector<HTMLButtonElement>(".st-cta")!
+    expect(ctaBefore.disabled).toBe(true)
+
+    const settingsBtn = Array.from(shadow.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "设置",
+    )!
+    settingsBtn.click()
+    await flushAsync(2)
+
+    const disabledHostsArea = shadow.querySelectorAll<HTMLTextAreaElement>("textarea.st-textarea")[0]!
+    disabledHostsArea.value = ""
+    disabledHostsArea.dispatchEvent(new Event("input", { bubbles: true }))
+    await flushAsync(2)
+
+    const saveBtn = Array.from(shadow.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("保存配置"),
+    )!
+    saveBtn.click()
+    await flushAsync(4)
+
+    expect(ctaBefore.disabled).toBe(false)
+    ctaBefore.click()
+    await flushAsync(8)
+    expect(document.body.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`).length).toBe(1)
   })
 })

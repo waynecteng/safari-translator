@@ -10,6 +10,26 @@ export type ClampInspectResult =
   | { kind: "unlocked"; snapshot: ClampStyleEntry[] }
   | { kind: "unreleasable"; reason: string }
 
+export interface ClampUnlockCandidate {
+  el: HTMLElement
+  props: string[]
+  display: string
+}
+
+export interface LineHeightNormalizeTarget {
+  el: HTMLElement
+  updates: ReadonlyArray<readonly [string, string]>
+}
+
+export type ClampInspectionPlan =
+  | { kind: "none-needed" }
+  | { kind: "unreleasable"; reason: string }
+  | {
+      kind: "unlockable"
+      candidates: ClampUnlockCandidate[]
+      lineHeightTargets: LineHeightNormalizeTarget[]
+    }
+
 const MAX_INSPECT_DEPTH = 12
 const MAX_UNLOCK_ANCESTORS = 5
 const LOCK_ATTR = "data-st-clamp-unlocked"
@@ -151,12 +171,13 @@ export class ClampManager {
   private readonly entries = new Map<HTMLElement, ClampStyleEntry>()
   private readonly normalizedLineHeightEls = new Set<HTMLElement>()
 
-  inspectAndUnlock(anchor: Element, inspectOptions: ClampInspectOptions = {}): ClampInspectResult {
-    const candidates: Array<{ el: HTMLElement; props: string[]; display: string }> = []
-    const lineHeightTargets: Array<{
-      el: HTMLElement
-      updates: ReadonlyArray<readonly [string, string]>
-    }> = []
+  /**
+   * Pure read phase: inspects ancestor clamping and bloated single-line row heights
+   * without mutating inline styles, allowing callers to batch layout reads before writes.
+   */
+  inspect(anchor: Element, inspectOptions: ClampInspectOptions = {}): ClampInspectionPlan {
+    const candidates: ClampUnlockCandidate[] = []
+    const lineHeightTargets: LineHeightNormalizeTarget[] = []
     let curr: Element | null = anchor
     let depth = 0
 
@@ -228,23 +249,34 @@ export class ClampManager {
       return { kind: "unreleasable", reason: "too-many-clamped-ancestors" }
     }
 
-    const applied: ClampStyleEntry[] = candidates.map((candidate) =>
+    return { kind: "unlockable", candidates, lineHeightTargets }
+  }
+
+  /** Pure write phase: applies a previously computed `ClampInspectionPlan` to live DOM styles. */
+  applyPlan(plan: ClampInspectionPlan): ClampInspectResult {
+    if (plan.kind === "none-needed" || plan.kind === "unreleasable") {
+      return plan
+    }
+
+    const applied: ClampStyleEntry[] = plan.candidates.map((candidate) =>
       this.unlockElementProps(candidate.el, candidate.props, candidate.display),
     )
-    for (const target of lineHeightTargets) {
+    for (const target of plan.lineHeightTargets) {
+      if (this.normalizedLineHeightEls.has(target.el)) continue
       this.normalizedLineHeightEls.add(target.el)
       applied.push(this.applyTemporaryStyles(target.el, target.updates))
     }
 
-    return { kind: "unlocked", snapshot: applied }
+    return applied.length > 0 ? { kind: "unlocked", snapshot: applied } : { kind: "none-needed" }
   }
 
-  /**
-   * Checks rendered ancestors right after inserting `.st-bilingual-wrapper` and releases
-   * tight fixed-height clipping (`height` + `overflow: hidden/clip`) that only overflows
-   * once translation lines are mounted.
-   */
-  unlockOverflowAfterRender(anchor: Element): void {
+  inspectAndUnlock(anchor: Element, inspectOptions: ClampInspectOptions = {}): ClampInspectResult {
+    return this.applyPlan(this.inspect(anchor, inspectOptions))
+  }
+
+  /** Pure read phase for post-render overflow checks before applying unlock writes. */
+  collectOverflowUnlockTargets(anchor: Element): ClampUnlockCandidate[] {
+    const targets: ClampUnlockCandidate[] = []
     let curr: Element | null = anchor
     let depth = 0
 
@@ -254,12 +286,32 @@ export class ClampManager {
         const style = globalThis.getComputedStyle(curr)
         if (style.position === "fixed" || style.position === "sticky") break
         if (isVerticallyClipped(curr, style, 10)) {
-          this.unlockElementProps(curr, ["height", "max-height", "overflow"], style.display)
+          targets.push({
+            el: curr,
+            props: ["height", "max-height", "overflow"],
+            display: style.display,
+          })
         }
       }
       curr = curr.parentElement
       depth += 1
     }
+    return targets
+  }
+
+  applyOverflowUnlockTargets(targets: readonly ClampUnlockCandidate[]): void {
+    for (const target of targets) {
+      this.unlockElementProps(target.el, target.props, target.display)
+    }
+  }
+
+  /**
+   * Checks rendered ancestors right after inserting `.st-bilingual-wrapper` and releases
+   * tight fixed-height clipping (`height` + `overflow: hidden/clip`) that only overflows
+   * once translation lines are mounted.
+   */
+  unlockOverflowAfterRender(anchor: Element): void {
+    this.applyOverflowUnlockTargets(this.collectOverflowUnlockTargets(anchor))
   }
 
   private unlockElementProps(

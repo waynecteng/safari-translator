@@ -4,6 +4,7 @@ interface EmittedAssetOrChunk {
   type: "chunk" | "asset"
   fileName: string
   code?: string
+  source?: string | Uint8Array
 }
 
 const NON_ASCII_RE = /[^\x00-\x7f]/gu
@@ -20,6 +21,13 @@ export function escapeAllNonAsciiToUnicodeEscapes(code: string): string {
       units.push(`\\u${char.charCodeAt(i).toString(16).padStart(4, "0")}`)
     }
     return units.join("")
+  })
+}
+
+export function escapeCssNonAscii(css: string): string {
+  return css.replace(NON_ASCII_RE, (char) => {
+    const cp = char.codePointAt(0) ?? 0
+    return `\\${cp.toString(16)} `
   })
 }
 
@@ -44,6 +52,14 @@ export function asciiOnlyPlugin(): Plugin {
           const escaped = escapeAllNonAsciiToUnicodeEscapes(output.code)
           assertPureAscii(escaped, output.fileName)
           output.code = escaped
+        } else if (
+          output.type === "asset" &&
+          output.fileName.endsWith(".css") &&
+          typeof output.source === "string"
+        ) {
+          const escapedCss = escapeCssNonAscii(output.source)
+          assertPureAscii(escapedCss, output.fileName)
+          output.source = escapedCss
         }
       }
     },

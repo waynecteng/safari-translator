@@ -32,7 +32,10 @@ export function resolveGmBridge(): GmBridge {
     typeof GM_xmlhttpRequest !== "undefined" ? GM_xmlhttpRequest : undefined,
   )
   const globalXhr = readGlobalProp("GM_xmlhttpRequest") as GmXmlHttpRequestFn | undefined
-  const xhrFn = gmObj?.xmlHttpRequest ?? lexicalXhr ?? globalXhr
+  const gmXhr = gmObj?.xmlHttpRequest
+  const boundGmXhr: GmXmlHttpRequestFn | undefined =
+    typeof gmXhr === "function" ? (details) => gmXhr.call(gmObj, details) : undefined
+  const xhrFn = boundGmXhr ?? lexicalXhr ?? globalXhr
 
   const lexicalGet = readLexical(() => (typeof GM_getValue !== "undefined" ? GM_getValue : undefined))
   const globalGet = readGlobalProp("GM_getValue") as typeof GM_getValue

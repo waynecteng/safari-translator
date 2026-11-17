@@ -168,8 +168,81 @@ function matchesAnySelector(el: Element, selectors: readonly string[]): boolean 
   return false
 }
 
-export function isInlineAtomElement(el: Element, rules: SkipRules): boolean {
-  return matchesAnySelector(el, rules.inlineAtomSelectors)
+const NON_INLINE_ATOM_TAGS = new Set([
+  "HTML",
+  "BODY",
+  "MAIN",
+  "ARTICLE",
+  "SECTION",
+  "ASIDE",
+  "NAV",
+  "HEADER",
+  "FOOTER",
+  "DIV",
+  "P",
+  "PRE",
+  "BLOCKQUOTE",
+  "UL",
+  "OL",
+  "LI",
+  "DL",
+  "DT",
+  "DD",
+  "TABLE",
+  "THEAD",
+  "TBODY",
+  "TFOOT",
+  "TR",
+  "TD",
+  "TH",
+  "CAPTION",
+  "FORM",
+  "FIELDSET",
+  "DETAILS",
+  "DIALOG",
+  "FIGURE",
+  "FIGCAPTION",
+  "ADDRESS",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+])
+
+export function getParentOrShadowHost(el: Element): Element | null {
+  if (el.parentElement) return el.parentElement
+  const root = typeof el.getRootNode === "function" ? el.getRootNode() : null
+  if (typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot) {
+    return root.host
+  }
+  return null
+}
+
+export function isEditableElement(el: Element): boolean {
+  if (el.ownerDocument?.designMode?.toLowerCase() === "on") return true
+  if ((el as HTMLElement).isContentEditable === true) return true
+  const raw = el.getAttribute("contenteditable")
+  if (raw !== null) {
+    const normalized = raw.trim().toLowerCase()
+    if (normalized !== "false" && normalized !== "inherit") return true
+  }
+  return false
+}
+
+export function isInlineAtomElement(
+  el: Element,
+  rules: SkipRules,
+  styleCache?: StyleCache,
+): boolean {
+  const tag = el.tagName.toUpperCase()
+  if (NON_INLINE_ATOM_TAGS.has(tag)) return false
+  if (tag === "MJX-CONTAINER" && el.getAttribute("display") === "true") return false
+  if (!matchesAnySelector(el, rules.inlineAtomSelectors)) return false
+  const style = styleCache ? styleCache.get(el) : globalThis.getComputedStyle?.(el)
+  if (style && BLOCK_DISPLAY_VALUES.has(style.display)) return false
+  return true
 }
 
 export function isNonTranslatableText(raw: string): boolean {
@@ -202,12 +275,12 @@ export function isStyleHidden(style: CSSStyleDeclaration): boolean {
  * on responsive wrappers whose descendants still compute `display: block`.
  */
 export function findHiddenAncestor(el: Element, styleCache: StyleCache): Element | null {
-  let current: Element | null = el.parentElement
+  let current: Element | null = getParentOrShadowHost(el)
   while (current && current.tagName !== "HTML") {
     if (isStyleHidden(styleCache.get(current))) {
       return current
     }
-    current = current.parentElement
+    current = getParentOrShadowHost(current)
   }
   return null
 }
@@ -394,41 +467,60 @@ export function isElementHidden(el: Element, styleCache: StyleCache): boolean {
   return isStyleHidden(styleCache.get(el)) || findHiddenAncestor(el, styleCache) !== null
 }
 
+function isElementHardExcluded(el: Element, rules: SkipRules): boolean {
+  const tag = el.tagName.toUpperCase()
+  if (HARD_SKIP_TAGS.has(tag)) {
+    return true
+  }
+  if (
+    el.classList.contains(BILINGUAL_WRAPPER_CLASS) ||
+    el.hasAttribute("data-st-ignore") ||
+    el.hasAttribute(DYNAMIC_SKIP_ATTR) ||
+    isEditableElement(el)
+  ) {
+    return true
+  }
+  if (tag !== "HTML" && tag !== "BODY") {
+    const translateAttr = el.getAttribute("translate")?.trim().toLowerCase()
+    if (
+      translateAttr === "no" ||
+      el.classList.contains("notranslate") ||
+      el.classList.contains("sr-only") ||
+      el.classList.contains("visually-hidden") ||
+      el.getAttribute("aria-hidden") === "true"
+    ) {
+      return true
+    }
+    if (tag === "HEADER" && !el.closest("article") && !matchesAnySelector(el, rules.includeSelectors)) {
+      return true
+    }
+    const excluded = matchesAnySelector(el, rules.excludeSelectors)
+    if (excluded && !matchesAnySelector(el, rules.includeSelectors)) {
+      return true
+    }
+  }
+  return false
+}
+
+export function isWithinExcludedSubtree(el: Element, rules: SkipRules): boolean {
+  let cur: Element | null = el
+  while (cur) {
+    if (isElementHardExcluded(cur, rules)) return true
+    const tag = cur.tagName.toUpperCase()
+    if (tag === "BODY" || tag === "HTML") break
+    cur = getParentOrShadowHost(cur)
+  }
+  return false
+}
+
 export function evaluateElement(
   el: Element,
   rules: SkipRules,
   styleCache: StyleCache,
 ): ElementFilterDecision {
   const tag = el.tagName.toUpperCase()
-  if (HARD_SKIP_TAGS.has(tag)) {
+  if (isElementHardExcluded(el, rules)) {
     return { kind: "skip-permanent" }
-  }
-  if (
-    el.classList.contains(BILINGUAL_WRAPPER_CLASS) ||
-    el.hasAttribute("data-st-ignore") ||
-    el.hasAttribute(DYNAMIC_SKIP_ATTR)
-  ) {
-    return { kind: "skip-permanent" }
-  }
-  if (tag !== "HTML" && tag !== "BODY") {
-    if (
-      el.getAttribute("translate") === "no" ||
-      el.classList.contains("notranslate") ||
-      el.classList.contains("sr-only") ||
-      el.classList.contains("visually-hidden")
-    ) {
-      return { kind: "skip-permanent" }
-    }
-    if (el.getAttribute("aria-hidden") === "true") {
-      return { kind: "skip-permanent" }
-    }
-    if (tag === "HEADER" && !el.closest("article") && !matchesAnySelector(el, rules.includeSelectors)) {
-      return { kind: "skip-permanent" }
-    }
-    const excluded = matchesAnySelector(el, rules.excludeSelectors)
-    if (excluded && !matchesAnySelector(el, rules.includeSelectors)) {
-      return { kind: "skip-permanent" }
-    }
   }
 
   // Single getComputedStyle read per element (avoid getBoundingClientRect here)
@@ -613,12 +705,4 @@ export function selectContentRoots(
   }
 
   return roots
-}
-
-export function selectContentRoot(
-  doc: Document,
-  mainContentOnly: boolean,
-  styleCache = createStyleCache(),
-): Element | null {
-  return selectPrimaryContentRoot(doc, mainContentOnly, styleCache)
 }

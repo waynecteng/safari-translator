@@ -18,6 +18,21 @@ typealias PlatformViewController = NSViewController
 
 let extensionBundleIdentifier = "com.hi5a2.safari-translator.Extension"
 
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WKScriptMessageHandler?
+
+    init(delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
+
 class ViewController: PlatformViewController, WKNavigationDelegate, WKScriptMessageHandler {
 
     @IBOutlet var webView: WKWebView!
@@ -31,9 +46,14 @@ class ViewController: PlatformViewController, WKNavigationDelegate, WKScriptMess
         self.webView.scrollView.isScrollEnabled = false
 #endif
 
-        self.webView.configuration.userContentController.add(self, name: "controller")
+        let contentController = self.webView.configuration.userContentController
+        contentController.removeScriptMessageHandler(forName: "controller")
+        contentController.add(WeakScriptMessageHandler(delegate: self), name: "controller")
 
-        self.webView.loadFileURL(Bundle.main.url(forResource: "Main", withExtension: "html")!, allowingReadAccessTo: Bundle.main.resourceURL!)
+        if let mainUrl = Bundle.main.url(forResource: "Main", withExtension: "html"),
+           let resourceUrl = Bundle.main.resourceURL {
+            self.webView.loadFileURL(mainUrl, allowingReadAccessTo: resourceUrl)
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -44,7 +64,6 @@ class ViewController: PlatformViewController, WKNavigationDelegate, WKScriptMess
 
         SFSafariExtensionManager.getStateOfSafariExtension(withIdentifier: extensionBundleIdentifier) { (state, error) in
             guard let state = state, error == nil else {
-                // Insert code to inform the user that something went wrong.
                 return
             }
 
@@ -67,7 +86,6 @@ class ViewController: PlatformViewController, WKNavigationDelegate, WKScriptMess
 
         SFSafariApplication.showPreferencesForExtension(withIdentifier: extensionBundleIdentifier) { error in
             guard error == nil else {
-                // Insert code to inform the user that something went wrong.
                 return
             }
 

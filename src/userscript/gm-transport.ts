@@ -175,7 +175,10 @@ export function createGmJsonTransport(xhrFn: GmXmlHttpRequestFn): ProxyJsonTrans
 
 /** Installs the GM transport globally inside the userscript bundle when available. */
 export function installGmTransport(gm: { xmlHttpRequest?: GmXmlHttpRequestFn }): boolean {
-  if (!gm.xmlHttpRequest) return false
+  if (!gm.xmlHttpRequest) {
+    setProxyJsonTransport(null)
+    return false
+  }
   setProxyJsonTransport(createGmJsonTransport(gm.xmlHttpRequest))
   return true
 }

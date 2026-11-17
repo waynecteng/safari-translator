@@ -13,13 +13,17 @@ import {
   type EngineConfig,
   type PageSessionSnapshot,
   type PageSessionStatus,
+  type ProxyErrorKind,
   type RuntimeMessage,
+  type SkipRules,
   type TranslateItem,
 } from "@/shared/schema"
 import { extractInlineAtomPayload, type ExtractedUnitPayload } from "./dom/atoms"
 import {
   createStyleCache,
   getPageSkipReason,
+  getParentOrShadowHost,
+  isWithinExcludedSubtree,
   selectContentRoots,
 } from "./dom/filter"
 import {
@@ -28,7 +32,11 @@ import {
   measureContainerTextLength,
   StableWindowTracker,
 } from "./dom/observers"
-import { hasAttachedBilingualWrapper, RenderManager } from "./dom/render"
+import {
+  hasAttachedBilingualWrapper,
+  RenderManager,
+  type PrecomputedBilingualLayout,
+} from "./dom/render"
 import { applySwapPlan, buildSwapPlan, type SwapPlan } from "./dom/swap"
 import { collectTranslationUnits, type TranslationUnit } from "./dom/traversal"
 
@@ -42,6 +50,99 @@ export interface SessionTransport {
 
 const DEFAULT_SESSION_TRANSPORT: SessionTransport = {
   sendMessage: sendRuntimeMessage,
+}
+
+/**
+ * Strips in-page `#anchor` fragments while preserving hash-router paths (`#/` and `#!/`)
+ * so clicking table-of-contents links never wipes out an active page translation.
+ */
+export function normalizeRouteIdentity(rawHref: string): string {
+  if (!rawHref) return ""
+  try {
+    const u = new URL(rawHref, globalThis.location?.href || "https://localhost")
+    const hashRoute = u.hash.startsWith("#!/") || u.hash.startsWith("#/") ? u.hash : ""
+    return `${u.origin}${u.pathname}${u.search}${hashRoute}`
+  } catch {
+    const hashIdx = rawHref.indexOf("#")
+    if (hashIdx === -1) return rawHref
+    const hash = rawHref.slice(hashIdx)
+    return hash.startsWith("#!/") || hash.startsWith("#/")
+      ? rawHref
+      : rawHref.slice(0, hashIdx)
+  }
+}
+
+interface NavigationEventTargetLike {
+  addEventListener?: (type: string, listener: () => void) => void
+  removeEventListener?: (type: string, listener: () => void) => void
+}
+
+function runCleanupSafely(fn: () => void): void {
+  try {
+    fn()
+  } catch {
+    // Ignore stale runtime teardown failures
+  }
+}
+
+/**
+ * Attaches shared page navigation and teardown listeners (`pagehide`, `popstate`,
+ * `hashchange`, `turbo:load`, `navigation`, and `history.pushState`/`replaceState`)
+ * for both WebExtension content scripts and Userscript bundles.
+ */
+export function bindSessionNavigationLifecycle(session: PageTranslatorSession): () => void {
+  const notifyHref = (): void => {
+    session.handleRouteChange(globalThis.location?.href ?? "")
+  }
+  const onPageHide = (): void => {
+    void session.revert()
+  }
+
+  window.addEventListener("pagehide", onPageHide)
+  window.addEventListener("popstate", notifyHref)
+  window.addEventListener("hashchange", notifyHref)
+  document.addEventListener("turbo:load", notifyHref)
+
+  const nav = (globalThis as { navigation?: NavigationEventTargetLike }).navigation
+  nav?.addEventListener?.("navigate", notifyHref)
+
+  let restoreHistory: (() => void) | null = null
+  const hist = globalThis.history
+  if (hist && typeof hist.pushState === "function" && typeof hist.replaceState === "function") {
+    const origPush = hist.pushState
+    const origReplace = hist.replaceState
+    const wrappedPush: typeof hist.pushState = function (this: History, ...args) {
+      const out = origPush.apply(this, args)
+      notifyHref()
+      return out
+    }
+    const wrappedReplace: typeof hist.replaceState = function (this: History, ...args) {
+      const out = origReplace.apply(this, args)
+      notifyHref()
+      return out
+    }
+    try {
+      hist.pushState = wrappedPush
+      hist.replaceState = wrappedReplace
+      restoreHistory = () => {
+        if (hist.pushState === wrappedPush) hist.pushState = origPush
+        if (hist.replaceState === wrappedReplace) hist.replaceState = origReplace
+      }
+    } catch {
+      restoreHistory = null
+    }
+  }
+
+  return () => {
+    runCleanupSafely(() => window.removeEventListener("pagehide", onPageHide))
+    runCleanupSafely(() => window.removeEventListener("popstate", notifyHref))
+    runCleanupSafely(() => window.removeEventListener("hashchange", notifyHref))
+    runCleanupSafely(() => document.removeEventListener("turbo:load", notifyHref))
+    runCleanupSafely(() => nav?.removeEventListener?.("navigate", notifyHref))
+    if (restoreHistory) {
+      runCleanupSafely(restoreHistory)
+    }
+  }
 }
 
 /**
@@ -157,11 +258,14 @@ export class PageTranslatorSession {
   private runToken = 0
   private lifecycleChain: Promise<void> = Promise.resolve()
   private collectionChain: Promise<void> = Promise.resolve()
-  private lastHref = globalThis.location?.href ?? ""
+  private lastRouteKey = normalizeRouteIdentity(globalThis.location?.href ?? "")
   private readonly scopeKey = `page-${Math.random().toString(36).slice(2, 10)}`
 
   private styleCache = createStyleCache()
   private claimedNodes = new WeakSet<Node>()
+  private readonly trackedContainers = new Set<Element>()
+  private observedRoots: Element[] = []
+  private routeAndRootObserver: MutationObserver | null = null
   private containerNodes = new WeakMap<Element, Set<Node>>()
   private containerLengths = new WeakMap<Element, number>()
   private containerVersions = new WeakMap<Element, number>()
@@ -175,11 +279,21 @@ export class PageTranslatorSession {
     (containers) => {
       void this.handleDynamicContainers(containers)
     },
+    (el) => isWithinExcludedSubtree(el, this.getCurrentEffectiveSkipRules()),
   )
 
   private activeSettings: AppSettings | null = null
 
   constructor(private readonly transport: SessionTransport = DEFAULT_SESSION_TRANSPORT) {}
+
+  private getCurrentEffectiveSkipRules(): SkipRules {
+    const base = this.activeSettings?.skipRules ?? DEFAULT_SETTINGS.skipRules
+    return resolveEffectiveSkipRules(globalThis.location?.hostname ?? "", base)
+  }
+
+  private hasRenderedArtifacts(): boolean {
+    return this.translatedCount > 0 || this.renderManager.hasActiveChanges()
+  }
 
   private enqueueLifecycle<T>(op: () => Promise<T>): Promise<T> {
     const run = this.lifecycleChain.then(op, op)
@@ -212,11 +326,26 @@ export class PageTranslatorSession {
     }
   }
 
+  /** Clears stale skip guards when user updates settings (e.g. removing host from disabledHosts). */
+  onSettingsUpdated(): void {
+    if (this.status === "idle" && this.skippedReason !== null) {
+      this.skippedReason = null
+      this.notifyBackgroundState()
+    }
+  }
+
   toggle(): Promise<PageSessionSnapshot> {
     return this.enqueueLifecycle(async () => {
-      if (this.status === "translating" || this.status === "translated") {
+      if (
+        this.status === "translating" ||
+        this.status === "translated" ||
+        (this.status === "error" && this.hasRenderedArtifacts())
+      ) {
         await this.revertInternal()
         return this.getSnapshot()
+      }
+      if (this.status === "error") {
+        this.resetLocalState()
       }
       await this.startInternal()
       return this.getSnapshot()
@@ -230,6 +359,8 @@ export class PageTranslatorSession {
       if (changed && (this.status === "translated" || this.status === "translating")) {
         await this.revertInternal()
         await this.startInternal(mode)
+      } else if (this.status === "error" && this.hasRenderedArtifacts()) {
+        await this.revertInternal()
       } else {
         this.notifyBackgroundState()
       }
@@ -244,6 +375,8 @@ export class PageTranslatorSession {
       if (changed && (this.status === "translated" || this.status === "translating")) {
         await this.revertInternal()
         await this.startInternal(this.displayMode, mainContentOnly)
+      } else if (this.status === "error" && this.hasRenderedArtifacts()) {
+        await this.revertInternal()
       } else {
         this.notifyBackgroundState()
       }
@@ -257,10 +390,15 @@ export class PageTranslatorSession {
         await this.revertInternal()
         await this.startInternal(this.displayMode, this.mainContentOnly)
       } else if (this.status === "error" || this.lastError !== null) {
-        this.lastError = null
-        this.abortedByError = false
-        this.status = "idle"
-        this.notifyBackgroundState()
+        if (this.hasRenderedArtifacts()) {
+          await this.revertInternal()
+        } else {
+          this.lastError = null
+          this.skippedReason = null
+          this.abortedByError = false
+          this.status = "idle"
+          this.notifyBackgroundState()
+        }
       }
       return this.getSnapshot()
     })
@@ -281,22 +419,54 @@ export class PageTranslatorSession {
     }
   }
 
+  private attachRouteAndRootGuard(roots: Element[]): void {
+    this.routeAndRootObserver?.disconnect()
+    this.routeAndRootObserver = null
+    this.observedRoots = roots.slice()
+    if (typeof MutationObserver === "undefined" || !document.body) return
+
+    // Watch body-level structural swaps so main-world SPA pushState navigations in Safari's
+    // isolated world still reset state promptly when <article>/<main> unmounts or URL changes.
+    this.routeAndRootObserver = new MutationObserver(() => {
+      const currentRoute = normalizeRouteIdentity(globalThis.location?.href ?? "")
+      if (currentRoute && this.lastRouteKey && currentRoute !== this.lastRouteKey) {
+        this.handleRouteChange(globalThis.location?.href ?? "")
+        return
+      }
+      if (
+        this.status !== "idle" &&
+        this.observedRoots.length > 0 &&
+        this.observedRoots.every((r) => !r.isConnected)
+      ) {
+        this.runToken += 1
+        void this.revert()
+      }
+    })
+    this.routeAndRootObserver.observe(document.body, { childList: true, subtree: true })
+  }
+
   private resetLocalState(): void {
     this.runToken += 1
     this.abortedByError = false
+    this.routeAndRootObserver?.disconnect()
+    this.routeAndRootObserver = null
+    this.observedRoots = []
     this.dynamicObserver.disconnect()
     this.hiddenObserver.disconnect()
-    this.renderManager.revertAll(this.displayMode)
+    this.stabilityTracker.reset()
+    this.renderManager.revertAll()
     this.claimedNodes = new WeakSet<Node>()
+    this.trackedContainers.clear()
     this.containerNodes = new WeakMap<Element, Set<Node>>()
     this.containerLengths = new WeakMap<Element, number>()
     this.containerVersions = new WeakMap<Element, number>()
     this.styleCache = createStyleCache()
     this.pendingCount = 0
     this.translatedCount = 0
+    this.skippedReason = null
     this.lastError = null
     this.status = "idle"
-    this.lastHref = globalThis.location?.href ?? this.lastHref
+    this.lastRouteKey = normalizeRouteIdentity(globalThis.location?.href ?? "") || this.lastRouteKey
   }
 
   private async revertInternal(): Promise<void> {
@@ -325,7 +495,7 @@ export class PageTranslatorSession {
     this.activeSettings = settings
     this.displayMode = overrideMode ?? settings.displayMode
     this.mainContentOnly = overrideMainContentOnly ?? settings.mainContentOnly
-    this.lastHref = globalThis.location?.href ?? ""
+    this.lastRouteKey = normalizeRouteIdentity(globalThis.location?.href ?? "")
 
     const skip = getPageSkipReason(globalThis.location, settings.skipRules)
     if (skip) {
@@ -354,6 +524,7 @@ export class PageTranslatorSession {
     this.translatedCount = 0
     this.pendingCount = 0
     this.status = "translating"
+    this.attachRouteAndRootGuard(roots)
     this.notifyBackgroundState()
 
     void this.runTranslationPass(roots, settings, token)
@@ -371,11 +542,17 @@ export class PageTranslatorSession {
   }
 
   handleRouteChange(nextHref: string): void {
-    if (!nextHref || nextHref === this.lastHref) return
-    this.lastHref = nextHref
-    if (this.status !== "idle") {
+    const nextRoute = normalizeRouteIdentity(nextHref)
+    if (!nextRoute || nextRoute === this.lastRouteKey) return
+    this.lastRouteKey = nextRoute
+    if (this.status !== "idle" || this.hasRenderedArtifacts()) {
       this.runToken += 1
       void this.revert()
+      return
+    }
+    if (this.skippedReason !== null) {
+      this.skippedReason = null
+      this.notifyBackgroundState()
     }
   }
 
@@ -404,12 +581,13 @@ export class PageTranslatorSession {
     let cur: Element | null = el
     while (cur && cur !== document.body && cur !== document.documentElement) {
       if (this.containerLengths.has(cur)) return cur
-      cur = cur.parentElement
+      cur = getParentOrShadowHost(cur)
     }
     return null
   }
 
   private recordClaimedContainer(container: Element, nodes: readonly Node[]): void {
+    this.trackedContainers.add(container)
     let tracked = this.containerNodes.get(container)
     if (!tracked) {
       tracked = new Set<Node>()
@@ -422,12 +600,29 @@ export class PageTranslatorSession {
     this.containerLengths.set(container, measureContainerTextLength(container))
   }
 
+  private releaseContainerTracking(container: Element): void {
+    const oldNodes = this.containerNodes.get(container)
+    if (oldNodes) {
+      for (const node of oldNodes) {
+        this.claimedNodes.delete(node)
+      }
+      this.containerNodes.delete(container)
+    }
+    for (const child of Array.from(container.childNodes)) {
+      this.claimedNodes.delete(child)
+    }
+    this.containerLengths.delete(container)
+    this.trackedContainers.delete(container)
+    this.containerVersions.set(container, (this.containerVersions.get(container) ?? 0) + 1)
+  }
+
   private async handleDynamicContainers(containers: Element[]): Promise<void> {
     const refreshTargets: Element[] = []
     const seen = new Set<Element>()
+    const rules = this.getCurrentEffectiveSkipRules()
 
     for (const rawEl of containers) {
-      if (!rawEl.isConnected) continue
+      if (!rawEl.isConnected || isWithinExcludedSubtree(rawEl, rules)) continue
       const target = this.findTrackedContainer(rawEl) ?? rawEl
       if (seen.has(target)) continue
       seen.add(target)
@@ -436,22 +631,23 @@ export class PageTranslatorSession {
       if (prevLen !== undefined) {
         const currentLen = measureContainerTextLength(target)
         if (currentLen !== prevLen) {
-          const oldNodes = this.containerNodes.get(target)
-          if (oldNodes) {
-            for (const node of oldNodes) {
-              this.claimedNodes.delete(node)
+          const affected = new Set<Element>([target])
+          for (const tracked of this.trackedContainers) {
+            if (tracked === target || target.contains(tracked)) {
+              affected.add(tracked)
             }
-            this.containerNodes.delete(target)
           }
-          for (const child of Array.from(target.childNodes)) {
-            this.claimedNodes.delete(child)
-          }
-          this.containerLengths.delete(target)
-          this.containerVersions.set(target, (this.containerVersions.get(target) ?? 0) + 1)
+
           const swapNodes = this.renderManager.getSwapNodesForContainer(target)
-          this.dynamicObserver.withIgnoredCharacterData(swapNodes, () => {
-            this.renderManager.clearContainer(target)
-          })
+          const clearedByRender = this.dynamicObserver.withIgnoredCharacterData(swapNodes, () =>
+            this.renderManager.clearContainer(target),
+          )
+          for (const cleared of clearedByRender) {
+            affected.add(cleared)
+          }
+          for (const container of affected) {
+            this.releaseContainerTracking(container)
+          }
         }
       }
       refreshTargets.push(target)
@@ -470,7 +666,8 @@ export class PageTranslatorSession {
         return null
       }
       const currentHref = globalThis.location?.href ?? ""
-      if (currentHref && this.lastHref && currentHref !== this.lastHref) {
+      const currentRoute = normalizeRouteIdentity(currentHref)
+      if (currentRoute && this.lastRouteKey && currentRoute !== this.lastRouteKey) {
         this.handleRouteChange(currentHref)
         return null
       }
@@ -511,14 +708,18 @@ export class PageTranslatorSession {
           continue
         }
 
-        const bilingualPayload = extractInlineAtomPayload(unit.nodes, effectiveRules)
+        const bilingualPayload = extractInlineAtomPayload(
+          unit.nodes,
+          effectiveRules,
+          this.styleCache,
+        )
         if (!bilingualPayload.hasProse) continue
 
         this.recordClaimedContainer(unit.container, unit.nodes)
         const containerVersion = this.containerVersions.get(unit.container) ?? 0
 
         if (this.displayMode === "translation-only") {
-          const swapPlan = buildSwapPlan(unit, effectiveRules)
+          const swapPlan = buildSwapPlan(unit, effectiveRules, this.styleCache)
           if (swapPlan.slots.length === 0) continue
           prepared.push({
             mode: "swap",
@@ -566,16 +767,34 @@ export class PageTranslatorSession {
     let consecutiveErrors = 0
     let stickyPartialError: string | null = null
 
-    const isFatalError = (message: string): boolean =>
-      /HTTP 401|HTTP 403|HTTP 404|Network error:/i.test(message)
+    type BatchFailureOutcome = {
+      ok: false
+      aborted: boolean
+      error: string
+      retryable?: boolean | undefined
+      errorKind?: ProxyErrorKind | undefined
+    }
 
-    const recordFailure = (message: string): void => {
-      stickyPartialError = message
-      this.lastError = message
+    type BatchOutcome =
+      | { ok: true; translations: string[]; partialError: string | null }
+      | BatchFailureOutcome
+
+    const isNonRetryableFailure = (failure: BatchFailureOutcome): boolean => {
+      if (failure.errorKind === "network" || failure.errorKind === "aborted") return true
+      if (failure.retryable === false) return true
+      if (failure.retryable === true) return false
+      return /HTTP 400|HTTP 401|HTTP 403|HTTP 404|HTTP 422|Invalid JSON response|Network error:/i.test(
+        failure.error,
+      )
+    }
+
+    const recordFailure = (failure: BatchFailureOutcome): void => {
+      stickyPartialError = failure.error
+      this.lastError = failure.error
       consecutiveErrors += 1
       this.notifyBackgroundState()
       const maxConsecutive = profile.maxConcurrentBatches === 1 ? 1 : 2
-      if (isFatalError(message) || consecutiveErrors >= maxConsecutive) {
+      if (isNonRetryableFailure(failure) || consecutiveErrors >= maxConsecutive) {
         this.abortedByError = true
         this.pendingCount = 0
         void this.transport
@@ -583,10 +802,6 @@ export class PageTranslatorSession {
           .catch(() => undefined)
       }
     }
-
-    type BatchOutcome =
-      | { ok: true; translations: string[]; partialError: string | null }
-      | { ok: false; aborted: boolean; error: string }
 
     const sendBatchRequest = async (items: TranslateItem[]): Promise<BatchOutcome> => {
       try {
@@ -601,14 +816,26 @@ export class PageTranslatorSession {
           items,
         })
         if (token !== this.runToken || this.abortedByError) {
-          return { ok: false, aborted: true, error: "" }
+          return { ok: false, aborted: true, error: "", retryable: false, errorKind: "aborted" }
         }
         const parsed = TranslateBatchResponseSchema.safeParse(rawRes)
         if (!parsed.success) {
-          return { ok: false, aborted: false, error: "Malformed translation response from background" }
+          return {
+            ok: false,
+            aborted: false,
+            error: "Malformed translation response from background",
+            retryable: false,
+            errorKind: "other",
+          }
         }
         if (!parsed.data.ok) {
-          return { ok: false, aborted: parsed.data.aborted, error: parsed.data.error }
+          return {
+            ok: false,
+            aborted: parsed.data.aborted,
+            error: parsed.data.error,
+            retryable: parsed.data.retryable,
+            errorKind: parsed.data.errorKind,
+          }
         }
         return { ok: true, translations: parsed.data.translations, partialError: null }
       } catch (err) {
@@ -623,17 +850,23 @@ export class PageTranslatorSession {
     const executeBatchWithRecovery = async (batch: PreparedUnit[]): Promise<BatchOutcome> => {
       const items = batch.map((b) => b.item)
       let res = await sendBatchRequest(items)
-      if (res.ok || res.aborted || token !== this.runToken || this.abortedByError || isFatalError(res.error)) {
+      if (
+        res.ok ||
+        res.aborted ||
+        token !== this.runToken ||
+        this.abortedByError ||
+        isNonRetryableFailure(res)
+      ) {
         return res
       }
 
       // Transient 429/5xx/timeout: brief backoff retry once before splitting
       await new Promise((resolve) => setTimeout(resolve, 120))
       if (token !== this.runToken || this.abortedByError) {
-        return { ok: false, aborted: true, error: "" }
+        return { ok: false, aborted: true, error: "", retryable: false, errorKind: "aborted" }
       }
       res = await sendBatchRequest(items)
-      if (res.ok || res.aborted || batch.length <= 1 || isFatalError(res.error)) {
+      if (res.ok || res.aborted || batch.length <= 1 || isNonRetryableFailure(res)) {
         return res
       }
 
@@ -644,7 +877,7 @@ export class PageTranslatorSession {
 
       for (let k = 0; k < batch.length; k += 1) {
         if (token !== this.runToken || this.abortedByError) {
-          return { ok: false, aborted: true, error: "" }
+          return { ok: false, aborted: true, error: "", retryable: false, errorKind: "aborted" }
         }
         const singleRes = await sendBatchRequest([batch[k]!.item])
         if (singleRes.ok) {
@@ -652,10 +885,10 @@ export class PageTranslatorSession {
           recoveredCount += 1
         } else {
           if (singleRes.aborted) {
-            return { ok: false, aborted: true, error: "" }
+            return { ok: false, aborted: true, error: "", retryable: false, errorKind: "aborted" }
           }
           singleError = singleRes.error
-          if (isFatalError(singleRes.error)) {
+          if (isNonRetryableFailure(singleRes)) {
             return singleRes
           }
         }
@@ -679,7 +912,7 @@ export class PageTranslatorSession {
 
           if (!outcome.ok) {
             if (!outcome.aborted) {
-              recordFailure(outcome.error)
+              recordFailure(outcome)
             }
             continue
           }
@@ -691,6 +924,26 @@ export class PageTranslatorSession {
           this.lastError = stickyPartialError
 
           const translations = outcome.translations
+          // Batch read phase: inspect clamp and float layout for all bilingual entries before any style writes
+          const precomputedLayouts = new Map<number, PrecomputedBilingualLayout>()
+          for (let j = 0; j < batch.length; j += 1) {
+            const entry = batch[j]
+            const out = translations[j]
+            if (!entry || entry.mode !== "bilingual") continue
+            if (typeof out !== "string" || out.trim().length === 0) continue
+            if (isUnchangedTranslation(entry.item.text, out)) continue
+            if (
+              entry.containerVersion !== undefined &&
+              (this.containerVersions.get(entry.unit.container) ?? 0) !== entry.containerVersion
+            ) {
+              continue
+            }
+            precomputedLayouts.set(
+              j,
+              this.renderManager.precomputeBilingualLayout(entry.unit, this.styleCache),
+            )
+          }
+
           for (let j = 0; j < batch.length; j += 1) {
             const entry = batch[j]
             if (!entry) continue
@@ -730,6 +983,7 @@ export class PageTranslatorSession {
                 translatedText: out,
                 payload: entry.bilingualPayload,
                 styleCache: this.styleCache,
+                precomputedLayout: precomputedLayouts.get(j),
               })
               if (!scheduled) continue
             }
@@ -738,7 +992,11 @@ export class PageTranslatorSession {
           }
         } catch (err) {
           if (token === this.runToken && !this.abortedByError) {
-            recordFailure(err instanceof Error ? err.message : String(err))
+            recordFailure({
+              ok: false,
+              aborted: false,
+              error: err instanceof Error ? err.message : String(err),
+            })
           }
         } finally {
           if (token === this.runToken) {

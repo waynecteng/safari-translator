@@ -1,4 +1,10 @@
-import { AppSettingsSchema, type AppSettings, type EngineConfig, type SkipRules } from "./schema"
+import {
+  AppSettingsSchema,
+  type AppSettings,
+  type EngineConfig,
+  type PageSessionSnapshot,
+  type SkipRules,
+} from "./schema"
 
 export const STORAGE_SETTINGS_KEY = "safari_translator_settings_v1"
 
@@ -33,7 +39,7 @@ export const DEFAULT_EXCLUDE_SELECTORS = [
   "mjx-container",
   ".katex",
   ".MathJax",
-  "[contenteditable='true']",
+  "[contenteditable]:not([contenteditable='false'])",
   "[data-st-ignore]",
   "[data-nosnippet]",
   "[translate='no']",
@@ -230,4 +236,56 @@ export function parseStoredSettings(raw: unknown): AppSettings {
 
   const parsed = AppSettingsSchema.safeParse(merged)
   return parsed.success ? parsed.data : DEFAULT_SETTINGS
+}
+
+export function parseLineList(raw: string): string[] {
+  return raw
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+}
+
+export type SettingsValidationResult =
+  | { ok: true; data: AppSettings }
+  | { ok: false; error: string }
+
+export function validateSettingsDraft(draft: unknown): SettingsValidationResult {
+  const parsed = AppSettingsSchema.safeParse(draft)
+  if (parsed.success) {
+    return { ok: true, data: parsed.data }
+  }
+  return {
+    ok: false,
+    error: "请填写非空的源/目标语言、Base URL 与模型名称后再保存。",
+  }
+}
+
+export function isSessionActiveOrRevertable(
+  snapshot: Pick<PageSessionSnapshot, "status" | "translatedCount"> | null | undefined,
+): boolean {
+  if (!snapshot) return false
+  if (snapshot.status === "translating" || snapshot.status === "translated") return true
+  return snapshot.status === "error" && snapshot.translatedCount > 0
+}
+
+export function describeSkippedReason(reason: string): string {
+  if (reason.startsWith("user-disabled:")) {
+    return "当前域名已配置跳过翻译。"
+  }
+  if (reason.startsWith("blocked-auth-host:")) {
+    return "当前站点属于登录或鉴权域名，已自动跳过。"
+  }
+  switch (reason) {
+    case "restricted-page":
+    case "unsupported-protocol":
+      return "当前页面协议不支持翻译。"
+    case "challenge-page":
+      return "当前页面为人机验证页，已自动跳过。"
+    case "empty-document":
+      return "当前页面未检测到可翻译的正文区块。"
+    case "hidden-tracking-iframe":
+      return "当前隐藏内嵌框架已自动跳过。"
+    default:
+      return `已跳过翻译 (${reason})`
+  }
 }

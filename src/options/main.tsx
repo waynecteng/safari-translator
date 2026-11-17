@@ -3,14 +3,16 @@ import { render } from "preact"
 import { useEffect, useRef, useState } from "preact/hooks"
 import {
   DEFAULT_SETTINGS,
+  parseLineList,
   parseStoredSettings,
   resolveActiveEngineConfig,
   STORAGE_SETTINGS_KEY,
+  validateSettingsDraft,
 } from "@/shared/config"
 import { addStorageChangeListener, sendRuntimeMessage } from "@/shared/ext"
 import { CacheStatsResponseSchema, type AppSettings, type CacheStatsResponse } from "@/shared/schema"
 
-function mergeSettingsUpdates(
+export function mergeSettingsUpdates(
   base: AppSettings,
   local: AppSettings,
   dirtyKeys: ReadonlySet<keyof AppSettings>,
@@ -53,16 +55,18 @@ const inputStyle = {
   fontSize: "13px",
 }
 
-function OptionsApp() {
+export function OptionsApp() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS)
   const [cacheStats, setCacheStats] = useState<CacheStatsResponse>({ entryCount: 0, approxBytes: 0 })
   const [saveNotice, setSaveNotice] = useState<string | null>(null)
+  const [saveError, setSaveError] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<string | null>(null)
   const [testing, setTesting] = useState(false)
   const dirtyKeysRef = useRef<Set<keyof AppSettings>>(new Set())
 
   function updateField<K extends keyof AppSettings>(key: K, value: AppSettings[K]): void {
     dirtyKeysRef.current.add(key)
+    setSaveError(null)
     setSettings((prev) => ({ ...prev, [key]: value }))
   }
 
@@ -86,32 +90,66 @@ function OptionsApp() {
   }
 
   async function handleSave(): Promise<void> {
+    setSaveError(null)
+    const precheck = validateSettingsDraft(settings)
+    if (!precheck.ok) {
+      setSaveError(precheck.error)
+      return
+    }
     const latestRaw = await sendRuntimeMessage<unknown>({ type: "GET_SETTINGS" })
     const latest = parseStoredSettings(latestRaw)
-    const merged = mergeSettingsUpdates(latest, settings, dirtyKeysRef.current)
-    await sendRuntimeMessage({ type: "SAVE_SETTINGS", settings: merged })
+    const merged = mergeSettingsUpdates(latest, precheck.data, dirtyKeysRef.current)
+    const validated = validateSettingsDraft(merged)
+    if (!validated.ok) {
+      setSaveError(validated.error)
+      return
+    }
+    const res = await sendRuntimeMessage<unknown>({
+      type: "SAVE_SETTINGS",
+      settings: validated.data,
+    })
+    if (!res || typeof res !== "object" || (res as { ok?: unknown }).ok !== true) {
+      setSaveError(
+        res && typeof res === "object" && typeof (res as { error?: unknown }).error === "string"
+          ? (res as { error: string }).error
+          : "设置保存失败，请检查配置项后重试。",
+      )
+      return
+    }
     dirtyKeysRef.current.clear()
-    setSettings(merged)
+    setSettings(validated.data)
     setSaveNotice("设置已保存")
     setTimeout(() => setSaveNotice(null), 2000)
   }
 
   async function handleTestEngine(): Promise<void> {
+    const validated = validateSettingsDraft(settings)
+    if (!validated.ok) {
+      setTestResult(`失败: ${validated.error}`)
+      return
+    }
     setTesting(true)
     setTestResult("正在发送测试请求...")
     try {
-      const res = await sendRuntimeMessage<{
-        ok: boolean
-        translated?: string
-        error?: string
-        latencyMs: number
-      }>({
+      const res = await sendRuntimeMessage<
+        | {
+            ok: boolean
+            translated?: string
+            error?: string
+            latencyMs: number
+          }
+        | undefined
+      >({
         type: "UI_TEST_ENGINE",
-        engine: resolveActiveEngineConfig(settings),
+        engine: resolveActiveEngineConfig(validated.data),
         sampleText: "Streaming responses lower perceived latency for users reading long articles.",
-        sourceLang: settings.sourceLang,
-        targetLang: settings.targetLang,
+        sourceLang: validated.data.sourceLang,
+        targetLang: validated.data.targetLang,
       })
+      if (!res || typeof res !== "object" || typeof res.ok !== "boolean") {
+        setTestResult("失败: 扩展后台未返回响应，请检查配置后重试")
+        return
+      }
       if (res.ok) {
         setTestResult(`成功 (${res.latencyMs}ms): ${res.translated ?? ""}`)
       } else {
@@ -155,6 +193,22 @@ function OptionsApp() {
           {saveNotice ?? "保存配置"}
         </button>
       </div>
+
+      {saveError && (
+        <div
+          role="alert"
+          style={{
+            padding: "9px 12px",
+            borderRadius: "8px",
+            border: "1px solid var(--danger)",
+            background: "var(--surface)",
+            color: "var(--danger)",
+            fontSize: "12.5px",
+          }}
+        >
+          {saveError}
+        </div>
+      )}
 
       <section style={cardStyle}>
         <h2 style={{ margin: 0, fontSize: "15px" }}>基础与显示</h2>
@@ -324,10 +378,7 @@ function OptionsApp() {
             onInput={(e) =>
               updateField("skipRules", {
                 ...settings.skipRules,
-                disabledHosts: e.currentTarget.value
-                  .split("\n")
-                  .map((s) => s.trim())
-                  .filter(Boolean),
+                disabledHosts: parseLineList(e.currentTarget.value),
               })
             }
           />
@@ -341,10 +392,7 @@ function OptionsApp() {
             onInput={(e) =>
               updateField("skipRules", {
                 ...settings.skipRules,
-                excludeSelectors: e.currentTarget.value
-                  .split("\n")
-                  .map((s) => s.trim())
-                  .filter(Boolean),
+                excludeSelectors: parseLineList(e.currentTarget.value),
               })
             }
           />
@@ -379,7 +427,9 @@ function OptionsApp() {
   )
 }
 
-const mount = document.getElementById("app")
-if (mount) {
-  render(<OptionsApp />, mount)
+if (typeof document !== "undefined") {
+  const mount = document.getElementById("app")
+  if (mount) {
+    render(<OptionsApp />, mount)
+  }
 }

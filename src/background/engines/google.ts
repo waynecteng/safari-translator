@@ -41,19 +41,49 @@ const NAMED_ENTITIES: Record<string, string> = {
   quot: '"',
   apos: "'",
   nbsp: " ",
+  mdash: "—",
+  ndash: "–",
+  hellip: "…",
+  lsquo: "‘",
+  rsquo: "’",
+  ldquo: "“",
+  rdquo: "”",
+  laquo: "«",
+  raquo: "»",
+  bull: "•",
+  middot: "·",
+  copy: "©",
+  reg: "®",
+  trade: "™",
+  times: "×",
+  divide: "÷",
+  minus: "−",
+  deg: "°",
+  ensp: "\u2002",
+  emsp: "\u2003",
+  thinsp: "\u2009",
+  zwnj: "\u200c",
+  zwj: "\u200d",
+}
+
+function safeFromCodePoint(cp: number, fallback: string): string {
+  if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+    return fallback
+  }
+  return String.fromCodePoint(cp)
 }
 
 export function decodeHtmlEntities(text: string): string {
-  return text.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos|nbsp);/g, (full, body: string) => {
+  return text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]+);/g, (full, body: string) => {
     if (body.startsWith("#x") || body.startsWith("#X")) {
       const cp = Number.parseInt(body.slice(2), 16)
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : full
+      return safeFromCodePoint(cp, full)
     }
     if (body.startsWith("#")) {
       const cp = Number.parseInt(body.slice(1), 10)
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : full
+      return safeFromCodePoint(cp, full)
     }
-    return NAMED_ENTITIES[body] ?? full
+    return NAMED_ENTITIES[body] ?? NAMED_ENTITIES[body.toLowerCase()] ?? full
   })
 }
 

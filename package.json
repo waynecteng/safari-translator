@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "build": "node scripts/build.mjs",
-    "safari:convert": "xcrun safari-web-extension-converter --project-location safari-host --app-name \"Safari Translator\" --bundle-identifier com.hi5a2.safari-translator --no-open --no-prompt --force dist"
+    "safari:convert": "node scripts/safari-convert.mjs"
   },
   "dependencies": {
     "preact": "^10.26.4",

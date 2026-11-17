@@ -27,6 +27,7 @@ export const USERSCRIPT_HEADER = [
   "// @grant              GM.getValue",
   "// @grant              GM.setValue",
   "// @grant              GM.addStyle",
+  "// @grant              GM_addStyle",
   "// @grant              GM_registerMenuCommand",
   "// @connect            *",
   "// ==/UserScript==",
@@ -173,7 +174,7 @@ function verifyDistArtifacts() {
   for (const file of allFiles) {
     const stat = fs.statSync(file)
     totalBytes += stat.size
-    if (file.endsWith(".js")) {
+    if (file.endsWith(".js") || file.endsWith(".css")) {
       const code = fs.readFileSync(file, "utf8")
       assertPureAscii(code, path.relative(DIST_DIR, file))
       if (

@@ -1,6 +1,6 @@
-# Safari Translator
+# Safari Translator Glossary
 
-A lightweight, self-use Safari web extension that translates full web pages in place with minimal DOM disruption and zero commercial bloat.
+Domain terms shared across the Safari MV2 Web Extension and single-file Safari Userscript targets.
 
 ## Language
 
@@ -11,7 +11,7 @@ A single active translation lifecycle attached to one document frame, holding it
 _Avoid_: Task, job, run, instance
 
 **Display Mode**:
-The presentation style applied to a Page Session: either `Bilingual` (source and translation shown together) or `TranslationOnly` (source text replaced in place).
+The presentation style applied to a Page Session: either `bilingual` (source and translation shown together) or `translation-only` (source text replaced in place).
 _Avoid_: View mode, theme, layout mode
 
 **Skip Gate**:
@@ -25,7 +25,7 @@ The smallest contiguous inline text run or semantic paragraph extracted from liv
 _Avoid_: Chunk, segment, item, block
 
 **Inline Atom**:
-A non-translatable inline element (such as `code`, `kbd`, math formulas, or `@handle` tokens) swapped for an out-of-band token during Engine calls and restored verbatim afterward.
+A non-translatable inline element (such as `code`, `kbd`, `svg`, math formulas, or `@handle` tokens) swapped for an out-of-band token during Engine calls and restored verbatim afterward.
 _Avoid_: Variable, placeholder, mask, entity
 
 **Stable Window**:
@@ -43,9 +43,9 @@ _Avoid_: Diff, text map, patch
 ### Execution & Engines
 
 **Engine**:
-A translation provider adapter invoked exclusively by the extension background context to translate structured payloads (`GoogleFree` or `OpenAICompatible`).
+A translation provider adapter (`google-free` or `openai-compatible`) invoked via the extension background `proxy-fetch` layer or the Userscript `GM.xmlHttpRequest` transport to translate structured payloads.
 _Avoid_: Service, driver, model, channel
 
 **Translation Cache**:
-The host-scoped persistent store keying completed translations by source hash, Engine identifier, target language, and Display Mode.
+The host-scoped persistent IndexedDB store keying completed translations by source hash, Engine identifier, target language, and Display Mode.
 _Avoid_: Storage, history, database

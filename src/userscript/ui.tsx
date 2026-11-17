@@ -1,13 +1,19 @@
 import { render } from "preact"
 import { useEffect, useRef, useState } from "preact/hooks"
-import { resolveActiveEngineConfig } from "@/shared/config"
+import { isEditableElement } from "@/content/dom/filter"
 import {
-  AppSettingsSchema,
-  type AppSettings,
-  type CacheStatsResponse,
-  type DisplayMode,
-  type EngineKind,
-  type PageSessionSnapshot,
+  describeSkippedReason,
+  isSessionActiveOrRevertable,
+  parseLineList,
+  resolveActiveEngineConfig,
+  validateSettingsDraft,
+} from "@/shared/config"
+import type {
+  AppSettings,
+  CacheStatsResponse,
+  DisplayMode,
+  EngineKind,
+  PageSessionSnapshot,
 } from "@/shared/schema"
 import type { UserscriptSettingsStore } from "./gm-settings"
 import panelCss from "./ui.css?raw"
@@ -51,34 +57,21 @@ export function clampPanelTop(
   return Math.round(Math.max(CAPSULE_MIN_TOP_PX, Math.min(topPx, maxTop)))
 }
 
-function isEditableEventTarget(target: EventTarget | null): boolean {
-  if (!target || typeof (target as Element).closest !== "function") return false
-  const el = target as Element
-  if (el.closest("input, textarea, select, [contenteditable=''], [contenteditable='true']")) {
-    return true
+export function isEditableKeyboardEvent(event: KeyboardEvent): boolean {
+  const path = typeof event.composedPath === "function" ? event.composedPath() : []
+  const candidates = path.length > 0 ? path : event.target ? [event.target] : []
+  for (const node of candidates) {
+    if (!node || typeof (node as Element).closest !== "function") continue
+    const el = node as Element
+    if (
+      el.matches?.("input, textarea, select") ||
+      el.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")
+    ) {
+      return true
+    }
+    if (isEditableElement(el)) return true
   }
-  return Boolean((el as HTMLElement).isContentEditable)
-}
-
-function describeSkippedReason(reason: string): string {
-  if (reason === "blocked-host" || reason === "user-disabled-host" || reason.startsWith("user-disabled:")) {
-    return "当前域名已配置跳过翻译。"
-  }
-  if (reason.startsWith("blocked-auth-host:")) {
-    return "当前站点属于登录或鉴权域名，已自动跳过。"
-  }
-  switch (reason) {
-    case "unsupported-protocol":
-      return "当前页面协议不支持翻译。"
-    case "challenge-page":
-      return "当前页面为人机验证页，已自动跳过。"
-    case "non-prose-document":
-      return "当前页面主要是纯代码/数据视图，已自动跳过。"
-    case "empty-document":
-      return "当前页面未检测到可翻译的正文区块。"
-    default:
-      return `已跳过翻译 (${reason})`
-  }
+  return false
 }
 
 function formatCapsuleTitle(snapshot: PageSessionSnapshot): string {
@@ -88,7 +81,9 @@ function formatCapsuleTitle(snapshot: PageSessionSnapshot): string {
     case "translated":
       return `已翻译 ${snapshot.translatedCount} 段（点击还原原文 · 右键或 Option+P 打开设置）`
     case "error":
-      return `${snapshot.lastError ?? "翻译失败"}（点击打开面板查看）`
+      return snapshot.translatedCount > 0
+        ? `${snapshot.lastError ?? "部分段落翻译失败"}（点击还原已译段落 · 右键打开面板）`
+        : `${snapshot.lastError ?? "翻译失败"}（点击打开面板查看）`
     case "idle":
       if (snapshot.skippedReason) {
         return `${describeSkippedReason(snapshot.skippedReason)}（点击打开面板查看）`
@@ -213,31 +208,28 @@ function DraggableCapsule({
   onOpenPanel,
 }: DraggableCapsuleProps) {
   const buttonRef = useRef<HTMLButtonElement | null>(null)
+  const listenerCleanupRef = useRef<(() => void) | null>(null)
   const [dragging, setDragging] = useState(false)
-  const latestTopRef = useRef(topPx)
-  latestTopRef.current = topPx
-  const onTopChangeRef = useRef(onTopChange)
-  onTopChangeRef.current = onTopChange
-  const onPrimaryClickRef = useRef(onPrimaryClick)
-  onPrimaryClickRef.current = onPrimaryClick
-  const onOpenPanelRef = useRef(onOpenPanel)
-  onOpenPanelRef.current = onOpenPanel
+  const latestPropsRef = useRef({ topPx, onTopChange, onPrimaryClick, onOpenPanel })
+  latestPropsRef.current = { topPx, onTopChange, onPrimaryClick, onOpenPanel }
+  const dragStateRef = useRef<{ moved: boolean; startY: number; startTop: number } | null>(null)
   const lastDragEndAtRef = useRef(0)
 
-  useEffect(() => {
-    const btn = buttonRef.current
+  const attachButtonRef = (btn: HTMLButtonElement | null): void => {
+    if (buttonRef.current === btn) return
+    listenerCleanupRef.current?.()
+    listenerCleanupRef.current = null
+    buttonRef.current = btn
     if (!btn) return
-
-    let dragState: { moved: boolean; startY: number; startTop: number } | null = null
 
     const onPointerDown = (event: Event) => {
       if (!("button" in event) || event.button !== 0) return
       const clientY = "clientY" in event && typeof event.clientY === "number" ? event.clientY : 0
       const pointerId = "pointerId" in event && typeof event.pointerId === "number" ? event.pointerId : 1
-      dragState = {
+      dragStateRef.current = {
         moved: false,
         startY: clientY,
-        startTop: latestTopRef.current,
+        startTop: latestPropsRef.current.topPx,
       }
       try {
         btn.setPointerCapture?.(pointerId)
@@ -247,6 +239,7 @@ function DraggableCapsule({
     }
 
     const onPointerMove = (event: Event) => {
+      const dragState = dragStateRef.current
       if (!dragState) return
       const clientY = "clientY" in event && typeof event.clientY === "number" ? event.clientY : 0
       const deltaY = clientY - dragState.startY
@@ -255,17 +248,18 @@ function DraggableCapsule({
         setDragging(true)
       }
       if (dragState.moved) {
-        onTopChangeRef.current(clampCapsuleTop(dragState.startTop + deltaY), false)
+        latestPropsRef.current.onTopChange(clampCapsuleTop(dragState.startTop + deltaY), false)
       }
     }
 
     const onPointerFinish = (event: Event) => {
+      const dragState = dragStateRef.current
       if (!dragState) return
       const didMove = dragState.moved
       const clientY = "clientY" in event && typeof event.clientY === "number" ? event.clientY : dragState.startY
       const nextTop = clampCapsuleTop(dragState.startTop + (clientY - dragState.startY))
       const pointerId = "pointerId" in event && typeof event.pointerId === "number" ? event.pointerId : 1
-      dragState = null
+      dragStateRef.current = null
       setDragging(false)
       try {
         if (btn.hasPointerCapture?.(pointerId)) {
@@ -276,12 +270,12 @@ function DraggableCapsule({
       }
       if (didMove) {
         lastDragEndAtRef.current = Date.now()
-        onTopChangeRef.current(nextTop, true)
+        latestPropsRef.current.onTopChange(nextTop, true)
       }
     }
 
     const onPointerCancel = () => {
-      dragState = null
+      dragStateRef.current = null
       setDragging(false)
     }
 
@@ -289,20 +283,20 @@ function DraggableCapsule({
     btn.addEventListener("pointermove", onPointerMove)
     btn.addEventListener("pointerup", onPointerFinish)
     btn.addEventListener("pointercancel", onPointerCancel)
-    return () => {
+    listenerCleanupRef.current = () => {
       btn.removeEventListener("pointerdown", onPointerDown)
       btn.removeEventListener("pointermove", onPointerMove)
       btn.removeEventListener("pointerup", onPointerFinish)
       btn.removeEventListener("pointercancel", onPointerCancel)
     }
-  }, [])
+  }
 
   const capsuleTitle = formatCapsuleTitle(snapshot)
 
   return (
     <div class="st-capsule-wrap" style={{ top: `${topPx}px` }}>
       <button
-        ref={buttonRef}
+        ref={attachButtonRef}
         type="button"
         class={`st-capsule${dragging ? " dragging" : ""}`}
         data-status={snapshot.status}
@@ -312,18 +306,18 @@ function DraggableCapsule({
         aria-label={`Safari 网页翻译一键开关，${capsuleTitle}，按回车翻译或还原，按上下方向键微调位置`}
         onClick={() => {
           if (Date.now() - lastDragEndAtRef.current < 150) return
-          onPrimaryClickRef.current()
+          latestPropsRef.current.onPrimaryClick()
         }}
         onContextMenu={(e) => {
           e.preventDefault()
-          onOpenPanelRef.current()
+          latestPropsRef.current.onOpenPanel()
         }}
         onKeyDown={(e) => {
           if (e.key === "ArrowUp" || e.key === "ArrowDown") {
             e.preventDefault()
             const delta = e.key === "ArrowUp" ? -KEYBOARD_STEP_PX : KEYBOARD_STEP_PX
-            onTopChangeRef.current(
-              clampCapsuleTop(latestTopRef.current + delta),
+            latestPropsRef.current.onTopChange(
+              clampCapsuleTop(latestPropsRef.current.topPx + delta),
               true,
               `浮标已${e.key === "ArrowUp" ? "上" : "下"}移`,
             )
@@ -388,7 +382,7 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
         return
       }
       if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-      if (isEditableEventTarget(event.target)) return
+      if (isEditableKeyboardEvent(event)) return
 
       if (event.code === "KeyT") {
         event.preventDefault()
@@ -433,12 +427,12 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
   }
 
   async function handleCapsulePrimaryClick(): Promise<void> {
-    if (snapshot.status === "error" || Boolean(snapshot.skippedReason)) {
+    if (Boolean(snapshot.skippedReason) || (snapshot.status === "error" && snapshot.translatedCount === 0)) {
       setPanelOpen(true)
       return
     }
     const next = await handleToggleTranslate()
-    if (next && (next.status === "error" || Boolean(next.skippedReason))) {
+    if (next && ((next.status === "error" && next.translatedCount === 0) || Boolean(next.skippedReason))) {
       setPanelOpen(true)
     }
   }
@@ -476,11 +470,11 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
   }
 
   async function handleSaveSettings(): Promise<void> {
-    const validated = AppSettingsSchema.safeParse(draft)
-    if (!validated.success) {
+    const validated = validateSettingsDraft(draft)
+    if (!validated.ok) {
       setSaveNotice({
         ok: false,
-        text: "请填写非空的源/目标语言、Base URL 与模型名称后再保存。",
+        text: validated.error,
       })
       return
     }
@@ -490,9 +484,13 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
     setDraft(saved)
     setSaveNotice({ ok: true, text: "设置已跨站保存" })
     setTimeout(() => setSaveNotice(null), 2000)
-    if (snapshot.status === "translated" || snapshot.status === "translating") {
+    if (
+      snapshot.status === "translated" ||
+      snapshot.status === "translating" ||
+      snapshot.skippedReason !== null
+    ) {
       const nextSnap = await actions.setEngine()
-      setSnapshot(nextSnap)
+      setSnapshot(actions.getSnapshot() ?? nextSnap)
     }
   }
 
@@ -538,7 +536,7 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
     }
   }
 
-  const active = snapshot.status === "translated" || snapshot.status === "translating"
+  const active = isSessionActiveOrRevertable(snapshot)
   const mode = snapshot.displayMode ?? settings.displayMode
   const openaiModel = resolveActiveEngineConfig(settings).kind === "openai-compatible"
     ? settings.openai.model
@@ -790,10 +788,21 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
                   onInput={(e) =>
                     updateDraft("skipRules", {
                       ...draft.skipRules,
-                      disabledHosts: e.currentTarget.value
-                        .split("\n")
-                        .map((s) => s.trim())
-                        .filter(Boolean),
+                      disabledHosts: parseLineList(e.currentTarget.value),
+                    })
+                  }
+                />
+              </label>
+
+              <label>
+                <span class="st-field-label">排除 CSS 选择器（每行一个）</span>
+                <textarea
+                  class="st-textarea"
+                  value={draft.skipRules.excludeSelectors.join("\n")}
+                  onInput={(e) =>
+                    updateDraft("skipRules", {
+                      ...draft.skipRules,
+                      excludeSelectors: parseLineList(e.currentTarget.value),
                     })
                   }
                 />
