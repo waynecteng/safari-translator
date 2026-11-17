@@ -28,3 +28,12 @@ DerivedData/
 *.ipa
 *.dSYM.zip
 *.dSYM
+
+# Local secrets, overrides, and databases (preserve example templates)
+.env*
+*.local.*
+!.env.example
+!.env.*.example
+data/
+*.db
+*.sqlite*
