@@ -1,5 +1,5 @@
 import { z } from "zod"
-import type { OpenAIConfig, TranslateItem } from "@/shared/schema"
+import { isHttpBaseUrl, type OpenAIConfig, type TranslateItem } from "@/shared/schema"
 import { ProxyFetchError, proxyFetchJson } from "../proxy-fetch"
 import { BatchCountMismatchError } from "./google"
 
@@ -28,27 +28,30 @@ const OllamaNativeResponseSchema = z.object({
 })
 
 export function buildEndpointUrl(baseUrl: string): { url: string; isOllamaNative: boolean } {
-  const trimmed = baseUrl.replace(/\/+$/, "")
-  if (trimmed.endsWith("/api/chat")) {
-    return { url: trimmed, isOllamaNative: true }
+  const trimmed = baseUrl.trim().replace(/\/+$/, "")
+  if (!isHttpBaseUrl(trimmed)) {
+    throw new Error("Invalid OpenAI Base URL: must be an absolute http:// or https:// URL")
   }
-  try {
-    const parsed = new URL(trimmed)
-    const cleanPath = parsed.pathname.replace(/\/+$/, "")
-    // Ollama default port 11434 serves /api/chat directly with native `think: false` and `keep_alive`
-    if (
-      parsed.port === "11434" &&
-      (cleanPath === "" || cleanPath === "/v1" || cleanPath === "/v1/chat/completions")
-    ) {
-      return { url: `${parsed.origin}/api/chat`, isOllamaNative: true }
-    }
-  } catch {
-    // Non-absolute fallback handled below
+  const parsed = new URL(trimmed)
+
+  const cleanPath = parsed.pathname.replace(/\/+$/, "")
+  if (cleanPath.endsWith("/api/chat")) {
+    return { url: `${parsed.origin}${cleanPath}${parsed.search}`, isOllamaNative: true }
   }
-  if (trimmed.endsWith("/chat/completions")) {
-    return { url: trimmed, isOllamaNative: false }
+  // Ollama default port 11434 serves /api/chat directly with native `think: false` and `keep_alive`
+  if (
+    parsed.port === "11434" &&
+    (cleanPath === "" || cleanPath === "/v1" || cleanPath === "/v1/chat/completions")
+  ) {
+    return { url: `${parsed.origin}/api/chat`, isOllamaNative: true }
   }
-  return { url: `${trimmed}/chat/completions`, isOllamaNative: false }
+  if (cleanPath.endsWith("/chat/completions")) {
+    return { url: `${parsed.origin}${cleanPath}${parsed.search}`, isOllamaNative: false }
+  }
+  return {
+    url: `${parsed.origin}${cleanPath}/chat/completions${parsed.search}`,
+    isOllamaNative: false,
+  }
 }
 
 function buildSystemPrompt(options: {

@@ -51,7 +51,7 @@
   - `CancelScope`：页面切换、导航或关闭翻译时取消在途批处理；
   - 合批与自动拆单：按字符上限与条数上限合批，遇返回条数不匹配（`BatchCountMismatchError`）自动降级逐条重试；
   - `InflightDedup`：同源、同引擎、同语言、同格式的在途请求复用同一 Promise。
-- **`cache.ts`**：IndexedDB 按 `(host, engineId, targetLang, mode, sourceHash)` 存储译文，支持容量上限驱逐与按站点清理。
+- **`cache.ts`**：IndexedDB 按 `(host, engineId, sourceLang, targetLang, format, preserveLineBreaks, text)` 的 64 位 FNV-1a 哈希键存储译文（不含 Display Mode），支持容量上限驱逐与按站点清理。
 - **`engines/google.ts`**：调用 `translate-pa.googleapis.com/v1/translateHtml`，保留 `white-space: pre-wrap` 换行标记并在输出前还原。
 - **`engines/openai.ts`**：双分支协议路由（`buildEndpointUrl`）：
   - **本地 Ollama 原生分支**：识别 `:11434` 端口（无论填写根地址、`/v1` 或 `/v1/chat/completions`）自动改写至原生 `/api/chat`，附带 `think: false` 与 `keep_alive: "10m"`，消除 Ollama `/v1` 忽略关闭思考参数导致的空转延迟；
@@ -73,11 +73,13 @@
 
 ### 3.5 构建与编码约束
 - `scripts/build.mjs` 将 `background.js`、`content.js` 与 `userscript/safari-translator.user.js` 各自打包为独立单文件 IIFE，无跨 chunk 动态 `import`。
-- `scripts/ascii-only.ts` 在 `generateBundle` 阶段将所有非 ASCII 字符转为 `\uXXXX`（完整处理 UTF-16 代理对），保证产物字节全部落在 `0x00`-`0x7F`，防止 Safari MV2 无 `charset` 背景页触发 `Code=7` 解码崩溃。
+- `scripts/ascii-only.ts` 在构建阶段将所有非 ASCII 字符转为 `.js` 的 `\uXXXX`（完整处理 UTF-16 代理对）与 `.css` 的十六进制转义，保证产物 `.js` 与 `.css` 字节全部落在 `0x00`-`0x7F`，防止 Safari MV2 无 `charset` 页面触发 `Code=7` 解码崩溃。
+- `scripts/safari-convert.mjs`（`npm run safari:convert`）在调用 `xcrun safari-web-extension-converter` 生成 `safari-host/` 期间，临时将 `dist/userscript/` 移出 `dist/`，防止单文件 Userscript 混入原生 `.appex` 资源包。
+- `scripts/generate-icons.mjs`（`npm run generate:icons`）使用 Node 内置 `zlib` 零外部依赖生成 `public/icons/` 下的 `16`、`48`、`128` 尺寸 PNG 图标。
 
 ---
 
 ## 4. 验收门禁
 1. `npm run typecheck` 零报错。
-2. `npm test` 全部单测通过（覆盖 `schema`、`atoms`、`swap`、`filter/traversal`、`clamp/observers`、`queue/engines`、`userscript` 与纯 ASCII 构建校验）。
-3. `npm run build` 成功生成 `dist/` 与 `dist/userscript/safari-translator.user.js`，全部 `.js` 字节严格处于 `0x00`-`0x7F`。
+2. `npm test` 全部 74 项单测通过（共 8 个测试文件，覆盖 `schema`、`atoms/swap`、`filter/traversal`、`clamp/observers`、`queue/engines`、`options-and-popup`、`userscript` 与纯 ASCII 构建校验）。
+3. `npm run build` 成功生成 `dist/` 与 `dist/userscript/safari-translator.user.js`，全部 `.js` 与 `.css`（`content.css`）字节严格处于 `0x00`-`0x7F`。

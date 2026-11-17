@@ -47,5 +47,5 @@ A translation provider adapter (`google-free` or `openai-compatible`) invoked vi
 _Avoid_: Service, driver, model, channel
 
 **Translation Cache**:
-The host-scoped persistent IndexedDB store keying completed translations by source hash, Engine identifier, target language, and Display Mode.
+The host-scoped persistent IndexedDB store keying completed translations by host, Engine identifier, source and target language, text format, line-break preservation flag, and source text (independent of Display Mode).
 _Avoid_: Storage, history, database

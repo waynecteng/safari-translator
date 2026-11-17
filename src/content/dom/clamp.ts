@@ -3,6 +3,9 @@ import { BLOCK_DISPLAY_VALUES, INLINE_BOX_DISPLAY_VALUES } from "./filter"
 export interface ClampStyleEntry {
   element: HTMLElement
   props: Array<{ name: string; value: string; priority: string }>
+  owners: Set<Element>
+  initialStyleAttr: string | null
+  lastWrittenStyleAttr: string | null
 }
 
 export type ClampInspectResult =
@@ -28,6 +31,7 @@ export type ClampInspectionPlan =
       kind: "unlockable"
       candidates: ClampUnlockCandidate[]
       lineHeightTargets: LineHeightNormalizeTarget[]
+      sharedAncestors?: HTMLElement[]
     }
 
 const MAX_INSPECT_DEPTH = 12
@@ -178,12 +182,16 @@ export class ClampManager {
   inspect(anchor: Element, inspectOptions: ClampInspectOptions = {}): ClampInspectionPlan {
     const candidates: ClampUnlockCandidate[] = []
     const lineHeightTargets: LineHeightNormalizeTarget[] = []
+    const sharedAncestors: HTMLElement[] = []
     let curr: Element | null = anchor
     let depth = 0
 
     while (curr && depth < MAX_INSPECT_DEPTH) {
       if (curr.tagName === "BODY" || curr.tagName === "HTML") break
       if (curr instanceof HTMLElement) {
+        if (this.entries.has(curr)) {
+          sharedAncestors.push(curr)
+        }
         const style = globalThis.getComputedStyle(curr)
         const position = style.position
         const webkitClamp = style.getPropertyValue("-webkit-line-clamp")
@@ -241,7 +249,7 @@ export class ClampManager {
       depth += 1
     }
 
-    if (candidates.length === 0 && lineHeightTargets.length === 0) {
+    if (candidates.length === 0 && lineHeightTargets.length === 0 && sharedAncestors.length === 0) {
       return { kind: "none-needed" }
     }
 
@@ -249,29 +257,51 @@ export class ClampManager {
       return { kind: "unreleasable", reason: "too-many-clamped-ancestors" }
     }
 
-    return { kind: "unlockable", candidates, lineHeightTargets }
+    return { kind: "unlockable", candidates, lineHeightTargets, sharedAncestors }
   }
 
   /** Pure write phase: applies a previously computed `ClampInspectionPlan` to live DOM styles. */
-  applyPlan(plan: ClampInspectionPlan): ClampInspectResult {
+  applyPlan(plan: ClampInspectionPlan, owner?: Element): ClampInspectResult {
     if (plan.kind === "none-needed" || plan.kind === "unreleasable") {
       return plan
     }
 
     const applied: ClampStyleEntry[] = plan.candidates.map((candidate) =>
-      this.unlockElementProps(candidate.el, candidate.props, candidate.display),
+      this.unlockElementProps(candidate.el, candidate.props, candidate.display, owner),
     )
+    if (plan.sharedAncestors) {
+      for (const anc of plan.sharedAncestors) {
+        const existing = this.entries.get(anc)
+        if (existing) {
+          existing.owners.add(owner ?? anc)
+          if (!applied.includes(existing)) {
+            applied.push(existing)
+          }
+        }
+      }
+    }
     for (const target of plan.lineHeightTargets) {
-      if (this.normalizedLineHeightEls.has(target.el)) continue
+      if (this.normalizedLineHeightEls.has(target.el)) {
+        const existing = this.entries.get(target.el)
+        if (existing) {
+          existing.owners.add(owner ?? target.el)
+          applied.push(existing)
+        }
+        continue
+      }
       this.normalizedLineHeightEls.add(target.el)
-      applied.push(this.applyTemporaryStyles(target.el, target.updates))
+      applied.push(this.applyTemporaryStyles(target.el, target.updates, owner))
     }
 
     return applied.length > 0 ? { kind: "unlocked", snapshot: applied } : { kind: "none-needed" }
   }
 
-  inspectAndUnlock(anchor: Element, inspectOptions: ClampInspectOptions = {}): ClampInspectResult {
-    return this.applyPlan(this.inspect(anchor, inspectOptions))
+  inspectAndUnlock(
+    anchor: Element,
+    inspectOptions: ClampInspectOptions = {},
+    owner?: Element,
+  ): ClampInspectResult {
+    return this.applyPlan(this.inspect(anchor, inspectOptions), owner ?? anchor)
   }
 
   /** Pure read phase for post-render overflow checks before applying unlock writes. */
@@ -299,9 +329,9 @@ export class ClampManager {
     return targets
   }
 
-  applyOverflowUnlockTargets(targets: readonly ClampUnlockCandidate[]): void {
+  applyOverflowUnlockTargets(targets: readonly ClampUnlockCandidate[], owner?: Element): void {
     for (const target of targets) {
-      this.unlockElementProps(target.el, target.props, target.display)
+      this.unlockElementProps(target.el, target.props, target.display, owner)
     }
   }
 
@@ -310,14 +340,15 @@ export class ClampManager {
    * tight fixed-height clipping (`height` + `overflow: hidden/clip`) that only overflows
    * once translation lines are mounted.
    */
-  unlockOverflowAfterRender(anchor: Element): void {
-    this.applyOverflowUnlockTargets(this.collectOverflowUnlockTargets(anchor))
+  unlockOverflowAfterRender(anchor: Element, owner?: Element): void {
+    this.applyOverflowUnlockTargets(this.collectOverflowUnlockTargets(anchor), owner ?? anchor)
   }
 
   private unlockElementProps(
     el: HTMLElement,
     propNames: readonly string[],
     computedDisplay: string,
+    owner?: Element,
   ): ClampStyleEntry {
     const updates: Array<[string, string]> = []
     for (const name of expandUnlockPropNames(propNames)) {
@@ -331,18 +362,26 @@ export class ClampManager {
         updates.push([name, unlockedValue])
       }
     }
-    return this.applyTemporaryStyles(el, updates)
+    return this.applyTemporaryStyles(el, updates, owner)
   }
 
   private applyTemporaryStyles(
     el: HTMLElement,
     updates: ReadonlyArray<readonly [string, string]>,
+    owner?: Element,
   ): ClampStyleEntry {
     let entry = this.entries.get(el)
     if (!entry) {
-      entry = { element: el, props: [] }
+      entry = {
+        element: el,
+        props: [],
+        owners: new Set<Element>(),
+        initialStyleAttr: el.getAttribute("style"),
+        lastWrittenStyleAttr: null,
+      }
       this.entries.set(el, entry)
     }
+    entry.owners.add(owner ?? el)
 
     // Snapshot all unsaved inline properties BEFORE mutating any style property:
     // setting shorthand "overflow" immediately overwrites "overflow-x"/"overflow-y" in browser CSSOM.
@@ -359,20 +398,49 @@ export class ClampManager {
       el.style.setProperty(name, value, "important")
     }
 
+    entry.lastWrittenStyleAttr = el.getAttribute("style")
     el.setAttribute(LOCK_ATTR, "1")
     return entry
   }
 
+  private restoreEntry(entry: ClampStyleEntry): void {
+    const el = entry.element
+    const styleUnchangedSinceUnlock = el.getAttribute("style") === entry.lastWrittenStyleAttr
+
+    for (const prop of entry.props) {
+      if (prop.value === "") {
+        el.style.removeProperty(prop.name)
+      } else {
+        el.style.setProperty(prop.name, prop.value, prop.priority)
+      }
+    }
+
+    if (styleUnchangedSinceUnlock) {
+      if (entry.initialStyleAttr === null) {
+        if (el.hasAttribute("style")) el.removeAttribute("style")
+      } else if (el.getAttribute("style") !== entry.initialStyleAttr) {
+        el.setAttribute("style", entry.initialStyleAttr)
+      }
+    } else if (el.getAttribute("style") === "") {
+      el.removeAttribute("style")
+    }
+
+    el.removeAttribute(LOCK_ATTR)
+  }
+
+  releaseOwner(owner: Element): void {
+    for (const [el, entry] of Array.from(this.entries.entries())) {
+      if (!entry.owners.delete(owner)) continue
+      if (entry.owners.size > 0) continue
+      this.restoreEntry(entry)
+      this.entries.delete(el)
+      this.normalizedLineHeightEls.delete(el)
+    }
+  }
+
   restoreAll(): void {
     for (const entry of this.entries.values()) {
-      for (const prop of entry.props) {
-        if (prop.value === "") {
-          entry.element.style.removeProperty(prop.name)
-        } else {
-          entry.element.style.setProperty(prop.name, prop.value, prop.priority)
-        }
-      }
-      entry.element.removeAttribute(LOCK_ATTR)
+      this.restoreEntry(entry)
     }
     this.entries.clear()
     this.normalizedLineHeightEls.clear()

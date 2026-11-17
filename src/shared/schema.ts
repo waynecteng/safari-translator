@@ -6,8 +6,23 @@ export type DisplayMode = z.infer<typeof DisplayModeSchema>
 export const EngineKindSchema = z.enum(["google-free", "openai-compatible"])
 export type EngineKind = z.infer<typeof EngineKindSchema>
 
+const HTTP_AUTHORITY_PREFIX_RE = /^https?:\/\/[^/\s\\?#]/i
+
+export function isHttpBaseUrl(value: string): boolean {
+  const trimmed = value.trim()
+  if (!HTTP_AUTHORITY_PREFIX_RE.test(trimmed)) return false
+  try {
+    const parsed = new URL(trimmed)
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname.length > 0
+  } catch {
+    return false
+  }
+}
+
 export const OpenAIConfigSchema = z.object({
-  baseUrl: z.string().trim().min(1),
+  baseUrl: z.string().trim().min(1).refine(isHttpBaseUrl, {
+    message: "Base URL must be an absolute http:// or https:// URL",
+  }),
   apiKey: z.string(),
   model: z.string().trim().min(1),
   temperature: z.number().min(0).max(2),

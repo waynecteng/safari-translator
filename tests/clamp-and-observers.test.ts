@@ -1295,4 +1295,345 @@ describe("render manager bilingual mount and clean revert", () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it("enforces MAX_REPEAT_TRANSLATIONS on nested inline mutations, re-translates equal-length and removed-node edits, and keeps translatedCount exact", async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+
+    const batchTexts: string[] = []
+    const session = new PageTranslatorSession({
+      sendMessage: async <T = unknown>(msg: RuntimeMessage): Promise<T> => {
+        if (msg.type === "GET_SETTINGS") {
+          return { ...DEFAULT_SETTINGS, autoTranslateDynamic: true, mainContentOnly: false } as T
+        }
+        if (msg.type === "TRANSLATE_BATCH") {
+          const texts = msg.items.map((it) => it.text)
+          batchTexts.push(...texts)
+          return {
+            ok: true,
+            translations: texts.map((t) => `ZH:${t}`),
+            fromCacheCount: 0,
+          } as T
+        }
+        return { ok: true } as T
+      },
+    })
+
+    try {
+      document.body.innerHTML = `<main><p id="status-p">Status: <span id="status-val">Running</span><span id="extra-clause"> now</span></p></main>`
+      const p = document.getElementById("status-p")!
+      const valSpan = document.getElementById("status-val")!
+      const extraSpan = document.getElementById("extra-clause")!
+
+      await session.toggle()
+      await vi.advanceTimersByTimeAsync(30)
+      expect(p.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe("ZH:Status: Running now")
+      expect(session.getSnapshot().translatedCount).toBe(1)
+
+      // 1) Equal-length text replacement ("Running" -> "Stopped", both 7 chars) MUST clear old wrapper and re-translate
+      valSpan.firstChild!.nodeValue = "Stopped"
+      await vi.advanceTimersByTimeAsync(1300)
+      expect(p.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe("ZH:Status: Stopped now")
+      expect(session.getSnapshot().translatedCount).toBe(1)
+
+      // 2) Pure child node removal (`removedNodes` with empty `addedNodes`) MUST re-translate and keep translatedCount === 1
+      extraSpan.remove()
+      await vi.advanceTimersByTimeAsync(1300)
+      expect(p.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe("ZH:Status: Stopped")
+      expect(session.getSnapshot().translatedCount).toBe(1)
+
+      // 3) Repeated nested <span> updates beyond MAX_REPEAT_TRANSLATIONS (5) MUST trip data-st-dynamic-skip on <p>
+      for (let i = 1; i <= 6; i += 1) {
+        valSpan.firstChild!.nodeValue = `Tick ${"x".repeat(i)}`
+        await vi.advanceTimersByTimeAsync(1300)
+      }
+      expect(p.getAttribute(DYNAMIC_SKIP_ATTR)).toBe("stable-window")
+      expect(batchTexts.length).toBeLessThanOrEqual(MAX_REPEAT_TRANSLATIONS)
+
+      await session.revert()
+      expect(p.hasAttribute(DYNAMIC_SKIP_ATTR)).toBe(false)
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("isolates nested block appends from ancestor translated containers and guards deferredTimer/flushBatch streaming races", async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+
+    const batchTexts: string[] = []
+    const session = new PageTranslatorSession({
+      sendMessage: async <T = unknown>(msg: RuntimeMessage): Promise<T> => {
+        if (msg.type === "GET_SETTINGS") {
+          return { ...DEFAULT_SETTINGS, autoTranslateDynamic: true, mainContentOnly: false } as T
+        }
+        if (msg.type === "TRANSLATE_BATCH") {
+          const texts = msg.items.map((it) => it.text)
+          batchTexts.push(...texts)
+          return {
+            ok: true,
+            translations: texts.map((t) => `ZH:${t}`),
+            fromCacheCount: 0,
+          } as T
+        }
+        return { ok: true } as T
+      },
+    })
+
+    try {
+      // 1) Appending 6 child <li> blocks inside a translated parent <li> must NOT re-translate parent/siblings or trip MAX_REPEAT_TRANSLATIONS
+      document.body.innerHTML = `
+        <ul id="comment-tree">
+          <li id="root-comment">
+            Root thread discussion starter
+            <ul id="reply-list">
+              <li id="reply-1">Reply item one</li>
+            </ul>
+          </li>
+        </ul>
+      `
+      const rootComment = document.getElementById("root-comment")!
+      const replyList = document.getElementById("reply-list")!
+
+      await session.toggle()
+      await vi.advanceTimersByTimeAsync(40)
+      expect(batchTexts.map((t) => t.trim())).toEqual([
+        "Root thread discussion starter",
+        "Reply item one",
+      ])
+
+      for (let i = 2; i <= 7; i += 1) {
+        const li = document.createElement("li")
+        li.id = `reply-${i}`
+        li.textContent = `Reply item number ${i}`
+        replyList.appendChild(li)
+        await vi.advanceTimersByTimeAsync(120)
+      }
+
+      expect(rootComment.hasAttribute(DYNAMIC_SKIP_ATTR)).toBe(false)
+      expect(batchTexts.filter((t) => t.trim() === "Root thread discussion starter")).toHaveLength(1)
+      expect(batchTexts.filter((t) => t.trim() === "Reply item one")).toHaveLength(1)
+      expect(document.getElementById("reply-7")?.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe(
+        "ZH:Reply item number 7",
+      )
+      expect(session.getSnapshot().translatedCount).toBe(8)
+
+      await session.revert()
+
+      // 2) Streaming token arriving 30ms before deferredTimer fires must NOT prematurely flush in flushBatch 20ms later
+      batchTexts.length = 0
+      document.body.innerHTML = `<main><p id="race-stream">Initial sentence</p></main>`
+      const streamP = document.getElementById("race-stream")!
+
+      await session.toggle()
+      await vi.advanceTimersByTimeAsync(30)
+      expect(batchTexts).toEqual(["Initial sentence"])
+
+      streamP.firstChild!.nodeValue = "Initial sentence chunk one"
+      await vi.advanceTimersByTimeAsync(50) // flushBatch runs -> schedules deferredTimer for +1100ms
+
+      await vi.advanceTimersByTimeAsync(1070) // 30ms before deferredTimer fires!
+      streamP.firstChild!.nodeValue = "Initial sentence chunk one chunk two"
+      // Advance 60ms so deferredTimer (+30ms) AND flushBatch (+50ms) both run while stream is still warm
+      await vi.advanceTimersByTimeAsync(60)
+      expect(batchTexts).toEqual(["Initial sentence"])
+
+      // After full quiet STABLE_WINDOW_MS, it translates exactly once
+      await vi.advanceTimersByTimeAsync(1150)
+      expect(batchTexts).toEqual(["Initial sentence", "Initial sentence chunk one chunk two"])
+
+      await session.revert()
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("resets on isolated-world body.replaceWith and skip-page SPA transitions, holds translating during concurrent passes, and clears open Shadow DOM", async () => {
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+
+    let delaySlowBatch = false
+    const slowGate: { release: (() => void) | null } = { release: null }
+
+    const session = new PageTranslatorSession({
+      sendMessage: async <T = unknown>(msg: RuntimeMessage): Promise<T> => {
+        if (msg.type === "GET_SETTINGS") {
+          return { ...DEFAULT_SETTINGS, autoTranslateDynamic: false, mainContentOnly: true } as T
+        }
+        if (msg.type === "TRANSLATE_BATCH") {
+          if (delaySlowBatch) {
+            await new Promise<void>((r) => {
+              slowGate.release = r
+            })
+          }
+          return {
+            ok: true,
+            translations: msg.items.map((it) => `ZH:${it.text.slice(0, 20)}`),
+            fromCacheCount: 0,
+          } as T
+        }
+        return { ok: true } as T
+      },
+    })
+
+    const origHref = window.location.href
+    try {
+      // 1) Empty/skipped page early return still watches documentElement and clears skippedReason on SPA route change
+      window.history.replaceState(null, "", "/spa-empty")
+      const detachedBody = document.body
+      detachedBody.remove()
+      await session.toggle()
+      expect(session.getSnapshot().skippedReason).toBe("empty-document")
+
+      document.documentElement.appendChild(detachedBody)
+      detachedBody.innerHTML = `<main><article><p>${"Valid article prose after SPA navigation from empty shell. ".repeat(4)}</p></article></main>`
+      // Simulate main-world URL change without calling wrapped history.pushState (use replaceState before bindSessionNavigationLifecycle)
+      window.history.replaceState(null, "", "/spa-page-1")
+      document.title = "SPA Page 1"
+      await new Promise((r) => setTimeout(r, 25))
+      expect(session.getSnapshot().skippedReason).toBeNull()
+
+      // 2) Astro/HTMX-style document.body.replaceWith(newBody) + main-world URL change resets status to idle
+      await session.toggle()
+      await new Promise((r) => setTimeout(r, 30))
+      expect(session.getSnapshot().status).toBe("translated")
+
+      window.history.replaceState(null, "", "/spa-page-2")
+      const nextBody = document.createElement("body")
+      nextBody.innerHTML = `<main><article><p id="p2">${"Second page article after full body swap in isolated world. ".repeat(4)}</p></article></main>`
+      document.body.replaceWith(nextBody)
+      await new Promise((r) => setTimeout(r, 25))
+      expect(session.getSnapshot().status).toBe("idle")
+
+      // 3) Concurrent translateSubtrees pass keeps status === "translating" until all pending batches settle
+      await session.toggle()
+      await new Promise((r) => setTimeout(r, 25))
+      await session.revert()
+
+      document.body.innerHTML = `
+        <main>
+          <article>
+            <p id="fast-p">${"Primary fast paragraph inside main article container. ".repeat(4)}</p>
+          </article>
+          <div id="extra-sub"><p>Concurrent revealed subtree paragraph</p></div>
+        </main>
+      `
+      const startPromise = session.toggle()
+      delaySlowBatch = true
+      const concurrentSub = session.translateSubtrees([document.getElementById("extra-sub")!])
+      await startPromise
+      await new Promise((r) => setTimeout(r, 30))
+      // Initial pass finished, but concurrentSub is still awaiting releaseSlowBatch -> status MUST remain "translating"
+      expect(session.getSnapshot().status).toBe("translating")
+      delaySlowBatch = false
+      slowGate.release?.()
+      await concurrentSub
+      await new Promise((r) => setTimeout(r, 20))
+      expect(session.getSnapshot().status).toBe("translated")
+      await session.revert()
+
+      // 4) RenderManager.clearContainer penetrates open ShadowRoot boundaries
+      document.body.innerHTML = `<div id="outer-card"><span id="shadow-host"></span></div>`
+      const outerCard = document.getElementById("outer-card")!
+      const shadowHost = document.getElementById("shadow-host")!
+      const sr = shadowHost.attachShadow({ mode: "open" })
+      const shadowP = document.createElement("p")
+      shadowP.textContent = "Paragraph inside open ShadowRoot"
+      sr.appendChild(shadowP)
+
+      const { collectTranslationUnits } = await import("@/content/dom/traversal")
+      const styles = createStyleCache()
+      const collected = await collectTranslationUnits({
+        root: outerCard,
+        rules: DEFAULT_SETTINGS.skipRules,
+        styleCache: styles,
+      })
+      const rm = new RenderManager()
+      for (const u of collected.units) {
+        rm.commitBilingual({
+          unit: u,
+          translatedText: "Shadow 内部译文",
+          payload: extractInlineAtomPayload(u.nodes, DEFAULT_SETTINGS.skipRules, styles),
+          styleCache: styles,
+        })
+      }
+      expect(sr.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe("Shadow 内部译文")
+      const clearedEls = rm.clearContainer(outerCard)
+      expect(clearedEls).toContain(shadowP)
+      expect(sr.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)).toBeNull()
+
+      // 5) Preserves CSS custom property shorthands (`padding: var(--card-pad)`) and releases clamp locks on clearContainer
+      const rawCardStyle =
+        "padding: var(--card-pad); -webkit-line-clamp: 2; display: -webkit-box; overflow: hidden;"
+      const rawLine1Style = "font-size: 14px; line-height: 36px; padding: var(--row-pad);"
+      document.body.innerHTML = `
+        <div id="var-card" style="${rawCardStyle}">
+          <p id="var-p1" style="${rawLine1Style}">First clamped row</p>
+          <p id="var-p2">Second clamped row</p>
+        </div>
+      `
+      const varCard = document.getElementById("var-card")!
+      const varP1 = document.getElementById("var-p1")!
+      const varP2 = document.getElementById("var-p2")!
+      const rmVar = new RenderManager()
+      const varStyles = createStyleCache()
+      const u1: TranslationUnit = {
+        id: "var-u1",
+        container: varP1,
+        nodes: [varP1.firstChild as Text],
+        isInlineContainer: false,
+        preserveLineBreaks: false,
+        anchorNode: varP1.firstChild as Text,
+      }
+      const u2: TranslationUnit = {
+        id: "var-u2",
+        container: varP2,
+        nodes: [varP2.firstChild as Text],
+        isInlineContainer: false,
+        preserveLineBreaks: false,
+        anchorNode: varP2.firstChild as Text,
+      }
+
+      rmVar.commitBilingual({
+        unit: u1,
+        translatedText: "第一行译文",
+        payload: extractInlineAtomPayload(u1.nodes, DEFAULT_SETTINGS.skipRules, varStyles),
+        styleCache: varStyles,
+      })
+      rmVar.commitBilingual({
+        unit: u2,
+        translatedText: "第二行译文",
+        payload: extractInlineAtomPayload(u2.nodes, DEFAULT_SETTINGS.skipRules, varStyles),
+        styleCache: varStyles,
+      })
+      expect(varCard.getAttribute("data-st-clamp-unlocked")).toBe("1")
+      expect(varP1.getAttribute("data-st-clamp-unlocked")).toBe("1")
+
+      // Clearing p1 restores p1's `padding: var(--row-pad)` immediately while keeping shared ancestor unlocked for p2
+      rmVar.clearContainer(varP1)
+      expect(varP1.hasAttribute("data-st-clamp-unlocked")).toBe(false)
+      expect(varP1.getAttribute("style")).toBe(rawLine1Style)
+      expect(varCard.getAttribute("data-st-clamp-unlocked")).toBe("1")
+
+      // Clearing p2 releases the last owner on varCard and restores `padding: var(--card-pad)` verbatim
+      rmVar.clearContainer(varP2)
+      expect(varCard.hasAttribute("data-st-clamp-unlocked")).toBe(false)
+      expect(varCard.getAttribute("style")).toBe(rawCardStyle)
+      expect(rmVar.hasActiveChanges()).toBe(false)
+    } finally {
+      session.dispose()
+      window.history.replaceState(null, "", origHref)
+      vi.unstubAllGlobals()
+    }
+  })
 })

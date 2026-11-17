@@ -32,9 +32,9 @@ safari-translator/
 │   ├── options/          # Extension settings page (Preact)
 │   └── shared/           # Zod schemas, IPC types, config defaults, and browser polyfills
 ├── safari-host/          # Xcode native App Extension host project
-├── scripts/              # Build scripts (pure 7-bit ASCII IIFE bundling)
+├── scripts/              # Build, 7-bit ASCII escaper, safari-convert wrapper & icon generator
 ├── public/               # Extension manifest (MV2) and icons
-└── tests/                # Vitest unit test suite (68 tests)
+└── tests/                # Vitest unit test suite (74 tests across 8 files)
 ```
 
 ---
@@ -50,9 +50,11 @@ safari-translator/
 
 ```bash
 npm install
-npm test            # Run 68 Vitest unit tests
-npm run typecheck   # Run strict TypeScript check
-npm run build       # Build dist/ (MV2 extension) and dist/userscript/safari-translator.user.js
+npm test                # Run 74 Vitest unit tests (8 test files)
+npm run typecheck       # Run strict TypeScript check
+npm run build           # Build dist/ (MV2 extension) and dist/userscript/safari-translator.user.js
+npm run safari:convert  # Sync dist/ into safari-host/ while stashing dist/userscript/ out of .appex
+npm run generate:icons  # Regenerate 16/48/128 PNG icons in public/icons/
 ```
 
 > **Important**: Do **not** enable the Userscript and the native Safari Web Extension on the same webpage at the same time, or both runtimes will inject into the DOM. Choose one deployment mode below.
@@ -75,7 +77,7 @@ To avoid Safari's restart / 24-hour reset on **Allow Unsigned Extensions** witho
 
 1. **Disable the Userscript** in `Userscripts` first so both modes never run on the same tab.
 2. Open **Safari** -> **Settings** (`⌘,`) -> **Advanced** -> check **Show features for web developers**, then check **Develop** -> **Allow Unsigned Extensions**.
-3. Open `safari-host/Safari Translator/Safari Translator.xcodeproj` in Xcode, select the **Safari Translator (macOS)** scheme, and press **Run** (`⌘R`).
+3. If regenerating the Xcode wrapper from `dist/`, run `npm run safari:convert` (`scripts/safari-convert.mjs` temporarily stashes `dist/userscript/` outside `dist/` so the standalone Userscript never gets bundled into `.appex`). Then open `safari-host/Safari Translator/Safari Translator.xcodeproj` in Xcode, select the **Safari Translator (macOS)** scheme, and press **Run** (`⌘R`).
 4. Enable **Safari Translator** in **Safari** -> **Settings** -> **Extensions** and grant website permissions.
 5. **Default Shortcuts**: **`Alt+Shift+T`** toggles page translation; **`Alt+Shift+M`** switches between bilingual and translation-only modes.
 

@@ -220,6 +220,65 @@ export function getParentOrShadowHost(el: Element): Element | null {
   return null
 }
 
+/**
+ * Matches `traversal.ts` block-container boundaries (`BLOCK_DISPLAY_VALUES` or list/definition
+ * items) so dynamic mutations inside nested block containers never bubble up to wipe an ancestor's
+ * inline prose translation.
+ */
+export function isBlockBoundaryElement(el: Element, styleCache?: StyleCache): boolean {
+  const tag = el.tagName.toUpperCase()
+  if (tag === "LI" || tag === "DT" || tag === "DD") return true
+  const style = styleCache
+    ? styleCache.get(el)
+    : typeof globalThis.getComputedStyle === "function"
+      ? globalThis.getComputedStyle(el)
+      : undefined
+  if (style) {
+    return BLOCK_DISPLAY_VALUES.has(style.display)
+  }
+  return NON_INLINE_ATOM_TAGS.has(tag)
+}
+
+/**
+ * Returns true if `node` is `ancestor` itself or a descendant of `ancestor`
+ * across both light DOM trees and ShadowRoot.host boundaries.
+ */
+export function isShadowIncludingInclusiveDescendant(ancestor: Element, node: Node): boolean {
+  if (ancestor === node || ancestor.contains(node)) return true
+  let cur: Element | null = node.nodeType === 1 ? (node as Element) : node.parentElement
+  if (!cur) {
+    const root = typeof node.getRootNode === "function" ? node.getRootNode() : null
+    cur = typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot ? root.host : null
+  }
+  while (cur) {
+    if (cur === ancestor || ancestor.contains(cur)) return true
+    cur = getParentOrShadowHost(cur)
+  }
+  return false
+}
+
+export function queryAllShadowIncluding(root: Element, selector: string): Element[] {
+  const results: Element[] = []
+  const visitedShadows = new WeakSet<ShadowRoot>()
+  const visit = (scope: Element | ShadowRoot): void => {
+    for (const matched of Array.from(scope.querySelectorAll(selector))) {
+      results.push(matched)
+    }
+    if (scope instanceof Element && scope.shadowRoot && !visitedShadows.has(scope.shadowRoot)) {
+      visitedShadows.add(scope.shadowRoot)
+      visit(scope.shadowRoot)
+    }
+    for (const el of Array.from(scope.querySelectorAll("*"))) {
+      if (el.shadowRoot && !visitedShadows.has(el.shadowRoot)) {
+        visitedShadows.add(el.shadowRoot)
+        visit(el.shadowRoot)
+      }
+    }
+  }
+  visit(root)
+  return results
+}
+
 export function isEditableElement(el: Element): boolean {
   if (el.ownerDocument?.designMode?.toLowerCase() === "on") return true
   if ((el as HTMLElement).isContentEditable === true) return true

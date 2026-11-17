@@ -55,9 +55,13 @@ export function asciiOnlyPlugin(): Plugin {
         } else if (
           output.type === "asset" &&
           output.fileName.endsWith(".css") &&
-          typeof output.source === "string"
+          (typeof output.source === "string" || output.source instanceof Uint8Array)
         ) {
-          const escapedCss = escapeCssNonAscii(output.source)
+          const rawCss =
+            typeof output.source === "string"
+              ? output.source
+              : new TextDecoder("utf-8").decode(output.source)
+          const escapedCss = escapeCssNonAscii(rawCss)
           assertPureAscii(escapedCss, output.fileName)
           output.source = escapedCss
         }

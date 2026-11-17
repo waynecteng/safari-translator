@@ -5,7 +5,13 @@ import {
   type ClampInspectionPlan,
   type ClampUnlockCandidate,
 } from "./clamp"
-import { BILINGUAL_WRAPPER_CLASS, TRANSLATED_ATTR, type StyleCache } from "./filter"
+import {
+  BILINGUAL_WRAPPER_CLASS,
+  isShadowIncludingInclusiveDescendant,
+  queryAllShadowIncluding,
+  TRANSLATED_ATTR,
+  type StyleCache,
+} from "./filter"
 import {
   extractFallbackBilingualInput,
   restoreSwapPlan,
@@ -100,7 +106,7 @@ export class RenderManager {
   private readonly clampManager = new ClampManager()
   private readonly markedContainers = new Set<Element>()
   private readonly activeContainers = new Set<Element>()
-  private readonly pendingPostRenderChecks: Element[] = []
+  private readonly pendingPostRenderChecks: Array<{ checkEl: Element; owner: Element }> = []
   private styledShadowRoots = new WeakSet<ShadowRoot>()
   private readonly shadowStyleElements = new Set<HTMLStyleElement>()
   private commitEpoch = 0
@@ -121,16 +127,22 @@ export class RenderManager {
 
   private flushPostRenderOverflows(): void {
     if (this.pendingPostRenderChecks.length === 0) return
-    const roots = Array.from(new Set(this.pendingPostRenderChecks))
+    const items = this.pendingPostRenderChecks.slice()
     this.pendingPostRenderChecks.length = 0
     // Read all newly rendered container heights first, then write unlock styles in one pass
-    const targets: ClampUnlockCandidate[] = []
-    for (const el of roots) {
-      if (!el.isConnected) continue
-      targets.push(...this.clampManager.collectOverflowUnlockTargets(el))
+    const batches: Array<{ owner: Element; targets: ClampUnlockCandidate[] }> = []
+    const seenPairs = new Set<Element>()
+    for (const item of items) {
+      if (!item.checkEl.isConnected || !item.owner.isConnected) continue
+      if (seenPairs.has(item.checkEl) && batches.some((b) => b.owner === item.owner)) continue
+      seenPairs.add(item.checkEl)
+      const targets = this.clampManager.collectOverflowUnlockTargets(item.checkEl)
+      if (targets.length > 0) {
+        batches.push({ owner: item.owner, targets })
+      }
     }
-    if (targets.length > 0) {
-      this.clampManager.applyOverflowUnlockTargets(targets)
+    for (const batch of batches) {
+      this.clampManager.applyOverflowUnlockTargets(batch.targets, batch.owner)
     }
   }
 
@@ -213,7 +225,7 @@ export class RenderManager {
 
     const restoreOutcome = restoreInlineAtoms(translatedText, payload)
     const layout = precomputedLayout ?? this.precomputeBilingualLayout(unit, styleCache)
-    const clampStatus = this.clampManager.applyPlan(layout.clampPlan)
+    const clampStatus = this.clampManager.applyPlan(layout.clampPlan, unit.container)
     const shouldRenderInline = unit.isInlineContainer || clampStatus.kind === "unreleasable"
     const floatWrap = layout.floatWrap
 
@@ -255,7 +267,10 @@ export class RenderManager {
         unit.container.appendChild(wrapper)
       }
       if (clampStatus.kind !== "unreleasable") {
-        this.pendingPostRenderChecks.push(wrapper.parentElement ?? unit.container)
+        this.pendingPostRenderChecks.push({
+          checkEl: wrapper.parentElement ?? unit.container,
+          owner: unit.container,
+        })
       }
 
       this.wrappers.add(wrapper)
@@ -277,14 +292,14 @@ export class RenderManager {
     fallbackPayload: ExtractedUnitPayload
     translatedFallbackText: string
     styleCache: StyleCache
-  }): { usedFallbackBilingual: boolean } {
+  }): { rendered: boolean; usedFallbackBilingual: boolean } {
     const res = options.apply()
     if (res.ok) {
       this.appliedSwaps.push({ container: options.unit.container, applied: res.applied })
       options.unit.container.setAttribute(TRANSLATED_ATTR, "1")
       this.markedContainers.add(options.unit.container)
       this.activeContainers.add(options.unit.container)
-      return { usedFallbackBilingual: false }
+      return { rendered: true, usedFallbackBilingual: false }
     }
 
     // Normalize swap HTML back into plain text / placeholders before bilingual fallback
@@ -292,20 +307,24 @@ export class RenderManager {
       options.translatedFallbackText,
       options.fallbackPayload,
     )
-    this.commitBilingual({
+    if (!fallback.text.trim()) {
+      return { rendered: false, usedFallbackBilingual: true }
+    }
+    const scheduled = this.commitBilingual({
       unit: options.unit,
       translatedText: fallback.text,
       payload: fallback.payload,
       styleCache: options.styleCache,
     })
-    return { usedFallbackBilingual: true }
+    return { rendered: scheduled, usedFallbackBilingual: true }
   }
 
   private isSwapInContainer(entry: TrackedSwap, container: Element): boolean {
     return (
-      entry.container === container ||
-      container.contains(entry.container) ||
-      entry.applied.slots.some((slot) => container.contains(slot.textNode))
+      isShadowIncludingInclusiveDescendant(container, entry.container) ||
+      entry.applied.slots.some((slot) =>
+        isShadowIncludingInclusiveDescendant(container, slot.textNode),
+      )
     )
   }
 
@@ -323,18 +342,18 @@ export class RenderManager {
 
   /**
    * Clears wrappers, anchors, and swaps for `container` AND any nested child containers
-   * inside it, returning every affected container so `PageTranslatorSession` releases their
-   * `claimedNodes` and length caches in lockstep.
+   * (including inside open `ShadowRoot`s), returning every affected container so
+   * `PageTranslatorSession` releases their `claimedNodes` and signature caches in lockstep.
    */
   clearContainer(container: Element): Element[] {
     const affected = new Set<Element>([container])
     for (const el of this.activeContainers) {
-      if (el === container || container.contains(el)) {
+      if (isShadowIncludingInclusiveDescendant(container, el)) {
         affected.add(el)
       }
     }
     for (const el of this.markedContainers) {
-      if (el === container || container.contains(el)) {
+      if (isShadowIncludingInclusiveDescendant(container, el)) {
         affected.add(el)
       }
     }
@@ -363,14 +382,21 @@ export class RenderManager {
     }
 
     for (const wrapper of Array.from(this.wrappers)) {
-      if (container.contains(wrapper)) {
+      if (isShadowIncludingInclusiveDescendant(container, wrapper)) {
         wrapper.remove()
         this.wrappers.delete(wrapper)
       }
     }
 
-    for (const orphanWrapper of Array.from(container.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`))) {
+    for (const orphanWrapper of queryAllShadowIncluding(container, `.${BILINGUAL_WRAPPER_CLASS}`)) {
       orphanWrapper.remove()
+    }
+
+    for (let i = this.pendingPostRenderChecks.length - 1; i >= 0; i -= 1) {
+      const pending = this.pendingPostRenderChecks[i]
+      if (pending && affected.has(pending.owner)) {
+        this.pendingPostRenderChecks.splice(i, 1)
+      }
     }
 
     for (let i = this.appliedSwaps.length - 1; i >= 0; i -= 1) {
@@ -380,6 +406,10 @@ export class RenderManager {
         restoreSwapPlan(entry.applied)
         this.appliedSwaps.splice(i, 1)
       }
+    }
+
+    for (const target of affected) {
+      this.clampManager.releaseOwner(target)
     }
 
     return Array.from(affected)

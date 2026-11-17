@@ -141,17 +141,27 @@ export class DispatchGate {
       })
     }
 
+    if (signal.aborted) {
+      const next = this.waiters.shift()
+      if (next) next()
+      throw createAbortError()
+    }
+
     // Reserve concurrency slot and staggered dispatch window atomically before awaiting interval
     this.activeCount += 1
     const now = Date.now()
     const scheduledAt = Math.max(now, this.nextAllowedAt)
-    this.nextAllowedAt = scheduledAt + this.minIntervalMs
+    const reservedNextAt = scheduledAt + this.minIntervalMs
+    this.nextAllowedAt = reservedNextAt
     const waitMs = scheduledAt - now
 
     if (waitMs > 0) {
       try {
         await delayAbortable(waitMs, signal)
       } catch (err) {
+        if (this.nextAllowedAt === reservedNextAt) {
+          this.nextAllowedAt = scheduledAt
+        }
         this.release()
         throw err
       }
@@ -166,11 +176,18 @@ export class DispatchGate {
 }
 
 async function delayAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    throw createAbortError()
+  }
   if (ms <= 0) return
   await new Promise<void>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(createAbortError())
+      return
+    }
     const onAbort = () => {
       clearTimeout(timer)
-      reject(new ProxyFetchError("aborted", "Translation request was cancelled", undefined, false))
+      reject(createAbortError())
     }
     const timer = setTimeout(() => {
       signal.removeEventListener("abort", onAbort)
@@ -285,6 +302,7 @@ interface InflightEntry {
   resolve: (value: string) => void
   reject: (reason: unknown) => void
   waiters: Set<AbortSignal>
+  aborted: boolean
   checkChunkAbort: () => void
 }
 
@@ -404,9 +422,15 @@ export class TranslationQueue {
       const remaining: Array<{ miss: (typeof misses)[number]; entry: InflightEntry }> = []
       const itemBindings: Array<{ index: number; entry: InflightEntry }> = []
 
+      const deleteInflightIfCurrent = (entry: InflightEntry): void => {
+        if (this.inflightSingle.get(entry.cacheKey) === entry) {
+          this.inflightSingle.delete(entry.cacheKey)
+        }
+      }
+
       for (const miss of misses) {
         const existing = this.inflightSingle.get(miss.cacheKey)
-        if (existing) {
+        if (existing && !existing.aborted) {
           attachWaiter(existing)
           itemBindings.push({ index: miss.index, entry: existing })
           continue
@@ -425,6 +449,7 @@ export class TranslationQueue {
           resolve,
           reject,
           waiters: new Set<AbortSignal>(),
+          aborted: false,
           checkChunkAbort: () => undefined,
         }
         attachWaiter(entry)
@@ -443,7 +468,12 @@ export class TranslationQueue {
         cursor += chunk.length
         const chunkController = new AbortController()
         const checkChunkAbort = () => {
+          if (chunkController.signal.aborted) return
           if (slice.every((item) => item.entry.waiters.size === 0)) {
+            for (const item of slice) {
+              item.entry.aborted = true
+              deleteInflightIfCurrent(item.entry)
+            }
             chunkController.abort(createAbortError())
           }
         }
@@ -461,7 +491,8 @@ export class TranslationQueue {
             plan.slice.every((item) => item.entry.waiters.size === 0)
           ) {
             for (const item of plan.slice) {
-              this.inflightSingle.delete(item.entry.cacheKey)
+              item.entry.aborted = true
+              deleteInflightIfCurrent(item.entry)
               item.entry.reject(createAbortError())
             }
             continue
@@ -481,13 +512,13 @@ export class TranslationQueue {
               if (input.enableCache && translated.length > 0) {
                 await this.cache.set(target.miss.cacheKey, input.host, translated)
               }
-              this.inflightSingle.delete(target.entry.cacheKey)
+              deleteInflightIfCurrent(target.entry)
               target.entry.resolve(translated)
             }
           } catch (err) {
             // Isolate failure/abort to this chunk's entries so subsequent chunks with active waiters continue
             for (const item of plan.slice) {
-              this.inflightSingle.delete(item.entry.cacheKey)
+              deleteInflightIfCurrent(item.entry)
               item.entry.reject(err)
             }
           }

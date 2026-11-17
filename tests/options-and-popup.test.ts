@@ -110,6 +110,56 @@ describe("OptionsApp and PopupApp boundary validation and error state recovery",
     await flushUi(3)
     expect(savedPayloads[0]?.openai.model).toBe("qwen3.5:9b")
     expect(saveBtn.textContent).toBe("设置已保存")
+
+    // Textarea raw draft preserves Enter newlines and Space characters in CSS descendant selectors,
+    // rejects relative baseUrl, and preserves same-tick multi-field autofill
+    const textareas = Array.from(host.querySelectorAll("textarea"))
+    const hostsArea = textareas[0]!
+    const exclArea = textareas[1]!
+
+    hostsArea.value = "github.com\n"
+    hostsArea.dispatchEvent(new Event("input", { bubbles: true }))
+    exclArea.value = ".card "
+    exclArea.dispatchEvent(new Event("input", { bubbles: true }))
+    await flushUi(2)
+    // Must NOT swallow trailing newline or trailing space while typing
+    expect(hostsArea.value).toBe("github.com\n")
+    expect(exclArea.value).toBe(".card ")
+
+    hostsArea.value = "github.com\n  gitlab.com  \n"
+    hostsArea.dispatchEvent(new Event("input", { bubbles: true }))
+    hostsArea.dispatchEvent(new Event("blur", { bubbles: true }))
+    exclArea.value = ".card .badge\n"
+    exclArea.dispatchEvent(new Event("input", { bubbles: true }))
+    exclArea.dispatchEvent(new Event("blur", { bubbles: true }))
+    await flushUi(2)
+    expect(hostsArea.value).toBe("github.com\ngitlab.com")
+    expect(exclArea.value).toBe(".card .badge")
+
+    // Relative / scheme-less baseUrl must be rejected before saving or testing
+    const baseUrlInput = inputs[2]!
+    const passInput = host.querySelector<HTMLInputElement>('input[type="password"]')!
+    baseUrlInput.value = "/relative/v1"
+    baseUrlInput.dispatchEvent(new Event("input", { bubbles: true }))
+    await flushUi(2)
+    saveBtn.click()
+    await flushUi(2)
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("http://")
+
+    // Same-tick multi-field autofill preserves both baseUrl and apiKey
+    baseUrlInput.value = "https://api.example.com/v1"
+    baseUrlInput.dispatchEvent(new Event("input", { bubbles: true }))
+    passInput.value = "sk-autofill-key"
+    passInput.dispatchEvent(new Event("input", { bubbles: true }))
+    await flushUi(2)
+
+    saveBtn.click()
+    await flushUi(3)
+    const lastSaved = savedPayloads[savedPayloads.length - 1]!
+    expect(lastSaved.openai.baseUrl).toBe("https://api.example.com/v1")
+    expect(lastSaved.openai.apiKey).toBe("sk-autofill-key")
+    expect(lastSaved.skipRules.disabledHosts).toEqual(["github.com", "gitlab.com"])
+    expect(lastSaved.skipRules.excludeSelectors).toEqual([".card .badge"])
   })
 
   it("allows one-click revert in PopupApp when status is error with partial translations", async () => {

@@ -256,7 +256,7 @@ export function validateSettingsDraft(draft: unknown): SettingsValidationResult 
   }
   return {
     ok: false,
-    error: "请填写非空的源/目标语言、Base URL 与模型名称后再保存。",
+    error: "请填写非空的源/目标语言、以 http:// 或 https:// 开头的完整 Base URL 与模型名称后再操作。",
   }
 }
 

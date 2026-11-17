@@ -11,11 +11,12 @@ import { ProxyFetchError } from "@/background/proxy-fetch"
 import {
   CancelScopeManager,
   DispatchGate,
+  executeTranslateBatchResponse,
   getBatchLimits,
   TranslationQueue,
 } from "@/background/queue"
 import { resolveSubmissionProfile } from "@/content/index"
-import type { EngineConfig, TranslateItem } from "@/shared/schema"
+import { OpenAIConfigSchema, type EngineConfig, type TranslateItem } from "@/shared/schema"
 
 const SAMPLE_ENGINE: EngineConfig = { kind: "google-free" }
 
@@ -946,5 +947,106 @@ describe("cache, dedup queue, and engine adapters", () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+
+  it("evicts aborted inflightSingle entries synchronously, guards DispatchGate wake-abort microtasks, and rejects non-http baseUrls", async () => {
+    // 1) Reject empty, relative, scheme-less, triple-slash, backslash, and non-HTTP OpenAI base URLs at both schema and adapter boundaries
+    for (const badUrl of [
+      "",
+      "   ",
+      "/v1",
+      "/chat/completions",
+      "127.0.0.1:11434/v1",
+      "http:///v1",
+      "https:///chat/completions",
+      "http://\\evil.com/v1",
+      "ftp://example.com/v1",
+    ]) {
+      expect(
+        OpenAIConfigSchema.safeParse({
+          baseUrl: badUrl,
+          apiKey: "sk-test",
+          model: "qwen3.5:9b",
+          temperature: 0.2,
+          disableThinking: true,
+        }).success,
+      ).toBe(false)
+      expect(() => buildEndpointUrl(badUrl)).toThrow(/http/i)
+    }
+
+    // 2) Synchronous inflightSingle eviction: cancelling scope-A while plan0 is writing IndexedDB must NOT poison scope-B on plan1
+    const cache = new TranslationCache()
+    const origSet = cache.set.bind(cache)
+    cache.set = async (k: string, h: string, t: string) => {
+      await new Promise((r) => setTimeout(r, 20))
+      return origSet(k, h, t)
+    }
+
+    const queue = new TranslationQueue(cache, async ({ items }) => {
+      await new Promise((r) => setTimeout(r, 10))
+      return items.map((it) => `ZH:${it.text.slice(0, 8)}`)
+    })
+
+    const item1 = makeItem("k1", "A".repeat(600))
+    const item2 = makeItem("k2", "B".repeat(600))
+
+    const pA = executeTranslateBatchResponse(queue, {
+      scopeKey: "scope-A",
+      host: "example.com",
+      sourceLang: "en",
+      targetLang: "zh-CN",
+      engine: SAMPLE_ENGINE,
+      enableCache: true,
+      items: [item1, item2],
+    })
+
+    // At 16ms: plan0 finished callEngine (10ms) and is inside cache.set (20ms). Cancel scope-A!
+    setTimeout(() => queue.cancelScopes.cancel("scope-A"), 16)
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Independent scope-B (never cancelled!) requests item2 right after scope-A aborted
+    const resB = await executeTranslateBatchResponse(queue, {
+      scopeKey: "scope-B",
+      host: "example.com",
+      sourceLang: "en",
+      targetLang: "zh-CN",
+      engine: SAMPLE_ENGINE,
+      enableCache: true,
+      items: [item2],
+    })
+    const resA = await pA
+
+    expect(resA).toMatchObject({ ok: false, aborted: true })
+    expect(resB).toEqual({
+      ok: true,
+      translations: ["ZH:BBBBBBBB"],
+      fromCacheCount: 0,
+    })
+
+    // 3) DispatchGate wake-abort microtask window: aborting c2 right when c1 releases must not run fn2 or deadlock c3
+    const gate = new DispatchGate(1, 80)
+    const c1 = new AbortController()
+    const c2 = new AbortController()
+    const c3 = new AbortController()
+    let fn2Executed = false
+
+    const g1 = gate.run(c1.signal, async () => {
+      await new Promise((r) => setTimeout(r, 5))
+      return "g1"
+    })
+    const g2 = gate.run(c2.signal, async () => {
+      fn2Executed = true
+      return "g2"
+    })
+    const g3 = gate.run(c3.signal, async () => "g3")
+
+    void g1.then(() => {
+      c2.abort()
+    })
+
+    await expect(g1).resolves.toBe("g1")
+    await expect(g2).rejects.toMatchObject({ kind: "aborted" })
+    expect(fn2Executed).toBe(false)
+    await expect(g3).resolves.toBe("g3")
   })
 })

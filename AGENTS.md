@@ -4,12 +4,14 @@ Dual-output Safari webpage translator (zero-signing single-file Userscript + nat
 
 ## Verification commands
 
-Run all three checks before claiming any change is complete:
+Run `typecheck`, `test`, and `build` before claiming any change is complete (use the last two scripts when updating `safari-host/` or icons):
 
 ```bash
-npm run typecheck   # tsc --noEmit (strict TypeScript)
-npm test            # Vitest suite (68 unit tests across 8 files)
-npm run build       # Builds dist/ (MV2 extension) + dist/userscript/safari-translator.user.js
+npm run typecheck       # tsc --noEmit (strict TypeScript)
+npm test                # Vitest suite (74 unit tests across 8 files)
+npm run build           # Builds dist/ (MV2 extension) + dist/userscript/safari-translator.user.js
+npm run safari:convert  # Regenerates safari-host/ via safari-web-extension-converter without bundling dist/userscript/
+npm run generate:icons  # Regenerates 16/48/128 PNG icons in public/icons/
 ```
 
 ## Directory layout
@@ -18,11 +20,11 @@ npm run build       # Builds dist/ (MV2 extension) + dist/userscript/safari-tran
 - `src/background/`: queue, IndexedDB cache, `proxy-fetch.ts`, and engine adapters (`google.ts`, `openai.ts`).
 - `src/content/`: DOM skip gate (`filter.ts`), time-sliced walker (`traversal.ts`), `InlineAtom` guard (`atoms.ts`), clamp unlock (`clamp.ts`), `StableWindow` observers (`observers.ts`), `SwapPlan` (`swap.ts`), and renderer (`render.ts`).
 - `src/userscript/`: lexical `GM` bridge (`gm-api.ts`), storage (`gm-settings.ts`), `GM.xmlHttpRequest` transport (`gm-transport.ts`), and Shadow DOM UI (`ui.tsx`).
-- `scripts/`: Vite build pipeline (`build.mjs`) and mandatory 7-bit ASCII escaper (`ascii-only.ts`).
+- `scripts/`: Vite build pipeline (`build.mjs`), mandatory 7-bit ASCII escaper (`ascii-only.ts`), Xcode converter wrapper (`safari-convert.mjs`), and PNG icon generator (`generate-icons.mjs`).
 
 ## Engineering invariants
 
-1. **Pure 7-bit ASCII bundles (`0x00`-`0x7F`)**: every emitted `.js` file in `dist/` must pass `scripts/ascii-only.ts` (`\uXXXX` escaping) so Safari MV2 background pages without a `charset` header never fail with `Code=7`.
+1. **Pure 7-bit ASCII bundles (`0x00`-`0x7F`)**: every emitted `.js` and `.css` file in `dist/` must pass `scripts/ascii-only.ts` (`\uXXXX` / CSS hex escaping) so Safari MV2 pages without a `charset` header never fail with `Code=7`.
 2. **Safari Userscripts lexical `GM`**: always resolve `typeof GM !== "undefined" ? GM : undefined` first in `src/userscript/gm-api.ts`; Safari Userscripts injects `GM` as a script-scoped lexical binding rather than a `window` property.
 3. **Ollama vs OpenAI thinking suppression**: `src/background/engines/openai.ts` routes `:11434` to native `/api/chat` (`think: false`, `keep_alive: "10m"`) and sends `reasoning_effort: "none"` (with HTTP `400` strip-and-retry fallback) to generic `/chat/completions` gateways.
 4. **DOM hot-path discipline**: never call `document.cloneNode(true)` or per-element `getBoundingClientRect()` during traversal; cache `getComputedStyle` once per element in a `WeakMap`.

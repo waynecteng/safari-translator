@@ -498,4 +498,111 @@ describe("Userscript UI, Shadow DOM isolation, and translation flow", () => {
     await flushAsync(8)
     expect(document.body.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`).length).toBe(1)
   })
+
+  it("preserves textarea newlines/spaces, blocks unvalidated/relative baseUrl test leaks, and clears error badge on settings save", async () => {
+    document.body.innerHTML = `<main><article><p>${"Long article paragraph for error recovery and draft validation testing. ".repeat(3)}</p></article></main>`
+    const xhrCalls: Array<{ url: string; auth: string | undefined }> = []
+    let failTranslation = true
+
+    const { gm } = createMemoryGmBridge((details) => {
+      xhrCalls.push({ url: details.url, auth: details.headers?.Authorization })
+      queueMicrotask(() => {
+        if (failTranslation) {
+          details.onload?.({ status: 401, statusText: "Unauthorized", responseText: "bad key" })
+          return
+        }
+        details.onload?.({
+          status: 200,
+          statusText: "OK",
+          responseText: JSON.stringify({
+            choices: [{ message: { content: "修复配置后的一键译文。" } }],
+          }),
+        })
+      })
+      return { abort: () => undefined }
+    })
+
+    teardown = bootstrapUserscript({ gm, cache: new TranslationCache() })
+    await flushAsync(3)
+
+    const shadow = document.getElementById("st-userscript-root")!.shadowRoot!
+    const capsule = shadow.querySelector<HTMLButtonElement>(".st-capsule")!
+    capsule.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }))
+    await flushAsync(2)
+
+    // Switch activeEngine to OpenAI and trigger 401 error
+    Array.from(shadow.querySelectorAll("button"))
+      .find((b) => b.textContent?.includes("qwen"))!
+      .click()
+    await flushAsync(2)
+    shadow.querySelector<HTMLButtonElement>(".st-cta")!.click()
+    await flushAsync(5)
+    expect(shadow.querySelector('.st-notice[data-tone="error"]')?.textContent).toContain("401")
+
+    // Open settings
+    Array.from(shadow.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === "设置")!
+      .click()
+    await flushAsync(2)
+
+    // 1) Textarea preserves Enter and Space while typing
+    const areas = shadow.querySelectorAll<HTMLTextAreaElement>("textarea.st-textarea")
+    areas[0]!.value = "example.org\n"
+    areas[0]!.dispatchEvent(new Event("input", { bubbles: true }))
+    areas[1]!.value = ".sidebar "
+    areas[1]!.dispatchEvent(new Event("input", { bubbles: true }))
+    await flushAsync(2)
+    expect(areas[0]!.value).toBe("example.org\n")
+    expect(areas[1]!.value).toBe(".sidebar ")
+
+    // 2) Blank or relative baseUrl in handleTestEngine MUST NOT send Authorization Bearer over XHR
+    const inputs = shadow.querySelectorAll<HTMLInputElement>("input.st-input")
+    const baseUrlInput = inputs[2]!
+    const apiKeyInput = inputs[4]!
+
+    xhrCalls.length = 0
+    baseUrlInput.value = "/relative-trap"
+    baseUrlInput.dispatchEvent(new Event("input", { bubbles: true }))
+    apiKeyInput.value = "sk-DO-NOT-LEAK"
+    apiKeyInput.dispatchEvent(new Event("input", { bubbles: true }))
+    await flushAsync(2)
+
+    const testBtn = Array.from(shadow.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("测试当前引擎"),
+    )!
+    testBtn.click()
+    await flushAsync(3)
+    expect(xhrCalls).toHaveLength(0)
+    expect(shadow.textContent).toContain("失败:")
+
+    // 3) Same-tick autofill of valid https baseUrl + apiKey, then Save clears error state so capsule translates on 1 click
+    failTranslation = false
+    baseUrlInput.value = "https://api.example.com/v1"
+    baseUrlInput.dispatchEvent(new Event("input", { bubbles: true }))
+    apiKeyInput.value = "sk-VALID-KEY"
+    apiKeyInput.dispatchEvent(new Event("input", { bubbles: true }))
+    await flushAsync(2)
+
+    Array.from(shadow.querySelectorAll("button"))
+      .find((b) => b.textContent?.includes("保存配置"))!
+      .click()
+    await flushAsync(4)
+
+    // Close panel -> capsule must be idle (not stuck in red error state) and 1 click translates immediately
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+    await flushAsync(2)
+    const restoredCapsule = shadow.querySelector<HTMLButtonElement>(".st-capsule")!
+    expect(restoredCapsule.getAttribute("data-status")).toBe("idle")
+
+    restoredCapsule.click()
+    await flushAsync(8)
+    expect(shadow.querySelector(".st-panel")).toBeNull()
+    expect(document.body.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe(
+      "修复配置后的一键译文。",
+    )
+    expect(xhrCalls[xhrCalls.length - 1]).toEqual({
+      url: "https://api.example.com/v1/chat/completions",
+      auth: "Bearer sk-VALID-KEY",
+    })
+  })
 })

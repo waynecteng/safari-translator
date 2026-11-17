@@ -99,6 +99,10 @@ export function extractInlineAtomPayload(
   }
 }
 
+const URL_BEARING_ATTRS = new Set(["href", "xlink:href", "src", "action", "formaction"])
+// eslint-disable-next-line no-control-regex
+const UNSAFE_URL_SCHEME_RE = /^[\u0000-\u0020]*(?:javascript:|vbscript:|data:text\/html)/i
+
 export function sanitizeAtomClone(source: Element): Element {
   const clone = source.cloneNode(true) as Element
   for (const unsafe of Array.from(
@@ -109,7 +113,11 @@ export function sanitizeAtomClone(source: Element): Element {
   for (const el of [clone, ...Array.from(clone.querySelectorAll("*"))]) {
     for (const attr of Array.from(el.attributes)) {
       const lower = attr.name.toLowerCase()
-      if (lower === "id" || lower.startsWith("on")) {
+      if (lower === "id" || lower === "srcdoc" || lower.startsWith("on")) {
+        el.removeAttribute(attr.name)
+        continue
+      }
+      if (URL_BEARING_ATTRS.has(lower) && UNSAFE_URL_SCHEME_RE.test(attr.value)) {
         el.removeAttribute(attr.name)
       }
     }

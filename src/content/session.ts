@@ -23,13 +23,15 @@ import {
   createStyleCache,
   getPageSkipReason,
   getParentOrShadowHost,
+  isBlockBoundaryElement,
+  isShadowIncludingInclusiveDescendant,
   isWithinExcludedSubtree,
   selectContentRoots,
 } from "./dom/filter"
 import {
   DynamicDomObserver,
   HiddenRegionObserver,
-  measureContainerTextLength,
+  measureContainerTextSignature,
   StableWindowTracker,
 } from "./dom/observers"
 import {
@@ -91,8 +93,11 @@ function runCleanupSafely(fn: () => void): void {
  * for both WebExtension content scripts and Userscript bundles.
  */
 export function bindSessionNavigationLifecycle(session: PageTranslatorSession): () => void {
+  let lastSeenHref = globalThis.location?.href ?? ""
   const notifyHref = (): void => {
-    session.handleRouteChange(globalThis.location?.href ?? "")
+    const href = globalThis.location?.href ?? ""
+    lastSeenHref = href
+    session.handleRouteChange(href)
   }
   const onPageHide = (): void => {
     void session.revert()
@@ -105,6 +110,26 @@ export function bindSessionNavigationLifecycle(session: PageTranslatorSession): 
 
   const nav = (globalThis as { navigation?: NavigationEventTargetLike }).navigation
   nav?.addEventListener?.("navigate", notifyHref)
+
+  // Persistent documentElement observer detects main-world history.pushState / replaceState
+  // route changes in Safari's isolated content script / @inject-into content Userscript world
+  // across body.replaceWith (Astro/HTMX), <head><title> updates, and characterData edits.
+  let docRouteObserver: MutationObserver | null = null
+  const docTarget = document.documentElement ?? document.body
+  if (typeof MutationObserver !== "undefined" && docTarget) {
+    docRouteObserver = new MutationObserver(() => {
+      const href = globalThis.location?.href ?? ""
+      if (href !== lastSeenHref) {
+        lastSeenHref = href
+        session.handleRouteChange(href)
+      }
+    })
+    docRouteObserver.observe(docTarget, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    })
+  }
 
   let restoreHistory: (() => void) | null = null
   const hist = globalThis.history
@@ -139,6 +164,8 @@ export function bindSessionNavigationLifecycle(session: PageTranslatorSession): 
     runCleanupSafely(() => window.removeEventListener("hashchange", notifyHref))
     runCleanupSafely(() => document.removeEventListener("turbo:load", notifyHref))
     runCleanupSafely(() => nav?.removeEventListener?.("navigate", notifyHref))
+    runCleanupSafely(() => docRouteObserver?.disconnect())
+    docRouteObserver = null
     if (restoreHistory) {
       runCleanupSafely(restoreHistory)
     }
@@ -255,10 +282,13 @@ export class PageTranslatorSession {
   private skippedReason: string | null = null
   private lastError: string | null = null
   private abortedByError = false
+  private initialPassCompleted = false
+  private activeSubtreePasses = 0
   private runToken = 0
   private lifecycleChain: Promise<void> = Promise.resolve()
   private collectionChain: Promise<void> = Promise.resolve()
   private lastRouteKey = normalizeRouteIdentity(globalThis.location?.href ?? "")
+  private lastObservedHref = globalThis.location?.href ?? ""
   private readonly scopeKey = `page-${Math.random().toString(36).slice(2, 10)}`
 
   private styleCache = createStyleCache()
@@ -266,8 +296,10 @@ export class PageTranslatorSession {
   private readonly trackedContainers = new Set<Element>()
   private observedRoots: Element[] = []
   private routeAndRootObserver: MutationObserver | null = null
+  private routeObserverTarget: Node | null = null
   private containerNodes = new WeakMap<Element, Set<Node>>()
-  private containerLengths = new WeakMap<Element, number>()
+  private containerSignatures = new WeakMap<Element, string>()
+  private containerUnitCounts = new WeakMap<Element, number>()
   private containerVersions = new WeakMap<Element, number>()
   private readonly renderManager = new RenderManager()
   private readonly stabilityTracker = new StableWindowTracker()
@@ -280,6 +312,7 @@ export class PageTranslatorSession {
       void this.handleDynamicContainers(containers)
     },
     (el) => isWithinExcludedSubtree(el, this.getCurrentEffectiveSkipRules()),
+    (el) => this.findTrackedContainer(el),
   )
 
   private activeSettings: AppSettings | null = null
@@ -326,10 +359,15 @@ export class PageTranslatorSession {
     }
   }
 
-  /** Clears stale skip guards when user updates settings (e.g. removing host from disabledHosts). */
+  /** Clears stale skip/error guards when user updates settings (e.g. fixing model/key or disabledHosts). */
   onSettingsUpdated(): void {
     if (this.status === "idle" && this.skippedReason !== null) {
       this.skippedReason = null
+      this.notifyBackgroundState()
+      return
+    }
+    if (this.status === "error" && !this.hasRenderedArtifacts()) {
+      this.resetLocalState()
       this.notifyBackgroundState()
     }
   }
@@ -393,10 +431,7 @@ export class PageTranslatorSession {
         if (this.hasRenderedArtifacts()) {
           await this.revertInternal()
         } else {
-          this.lastError = null
-          this.skippedReason = null
-          this.abortedByError = false
-          this.status = "idle"
+          this.resetLocalState()
           this.notifyBackgroundState()
         }
       }
@@ -412,6 +447,7 @@ export class PageTranslatorSession {
   dispose(): void {
     const hadPending = this.pendingCount > 0
     this.resetLocalState()
+    this.disconnectRouteObserver()
     if (hadPending) {
       void this.transport
         .sendMessage({ type: "CANCEL_SCOPE", scopeKey: this.scopeKey })
@@ -419,37 +455,69 @@ export class PageTranslatorSession {
     }
   }
 
-  private attachRouteAndRootGuard(roots: Element[]): void {
+  private disconnectRouteObserver(): void {
     this.routeAndRootObserver?.disconnect()
     this.routeAndRootObserver = null
-    this.observedRoots = roots.slice()
-    if (typeof MutationObserver === "undefined" || !document.body) return
+    this.routeObserverTarget = null
+  }
 
-    // Watch body-level structural swaps so main-world SPA pushState navigations in Safari's
-    // isolated world still reset state promptly when <article>/<main> unmounts or URL changes.
+  private ensureRouteAndRootGuard(roots?: Element[]): void {
+    if (roots !== undefined) {
+      this.observedRoots = roots.slice()
+    }
+    if (typeof MutationObserver === "undefined") return
+    const target = document.documentElement ?? document.body
+    if (!target) return
+
+    if (this.routeAndRootObserver && this.routeObserverTarget === target) {
+      return
+    }
+
+    this.disconnectRouteObserver()
+    this.routeObserverTarget = target
+    this.lastObservedHref = globalThis.location?.href ?? ""
+
+    // Persistent documentElement watcher ensures main-world SPA pushState navigations in Safari's
+    // isolated world always reset state across body.replaceWith (Astro/HTMX), <title>/characterData
+    // updates, and early skip/empty-document pages.
     this.routeAndRootObserver = new MutationObserver(() => {
-      const currentRoute = normalizeRouteIdentity(globalThis.location?.href ?? "")
-      if (currentRoute && this.lastRouteKey && currentRoute !== this.lastRouteKey) {
-        this.handleRouteChange(globalThis.location?.href ?? "")
-        return
+      const currentHref = globalThis.location?.href ?? ""
+      if (currentHref !== this.lastObservedHref) {
+        this.lastObservedHref = currentHref
+        const currentRoute = normalizeRouteIdentity(currentHref)
+        if (currentRoute && this.lastRouteKey && currentRoute !== this.lastRouteKey) {
+          this.handleRouteChange(currentHref)
+          return
+        }
+      } else if (this.status !== "idle" || this.skippedReason !== null) {
+        const currentRoute = normalizeRouteIdentity(currentHref)
+        if (currentRoute && this.lastRouteKey && currentRoute !== this.lastRouteKey) {
+          this.handleRouteChange(currentHref)
+          return
+        }
       }
       if (
         this.status !== "idle" &&
         this.observedRoots.length > 0 &&
         this.observedRoots.every((r) => !r.isConnected)
       ) {
+        this.observedRoots = []
         this.runToken += 1
         void this.revert()
       }
     })
-    this.routeAndRootObserver.observe(document.body, { childList: true, subtree: true })
+    this.routeAndRootObserver.observe(target, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    })
   }
 
   private resetLocalState(): void {
     this.runToken += 1
     this.abortedByError = false
-    this.routeAndRootObserver?.disconnect()
-    this.routeAndRootObserver = null
+    this.initialPassCompleted = false
+    this.activeSubtreePasses = 0
     this.observedRoots = []
     this.dynamicObserver.disconnect()
     this.hiddenObserver.disconnect()
@@ -458,7 +526,8 @@ export class PageTranslatorSession {
     this.claimedNodes = new WeakSet<Node>()
     this.trackedContainers.clear()
     this.containerNodes = new WeakMap<Element, Set<Node>>()
-    this.containerLengths = new WeakMap<Element, number>()
+    this.containerSignatures = new WeakMap<Element, string>()
+    this.containerUnitCounts = new WeakMap<Element, number>()
     this.containerVersions = new WeakMap<Element, number>()
     this.styleCache = createStyleCache()
     this.pendingCount = 0
@@ -466,7 +535,9 @@ export class PageTranslatorSession {
     this.skippedReason = null
     this.lastError = null
     this.status = "idle"
-    this.lastRouteKey = normalizeRouteIdentity(globalThis.location?.href ?? "") || this.lastRouteKey
+    const href = globalThis.location?.href ?? ""
+    this.lastObservedHref = href
+    this.lastRouteKey = normalizeRouteIdentity(href) || this.lastRouteKey
   }
 
   private async revertInternal(): Promise<void> {
@@ -495,7 +566,10 @@ export class PageTranslatorSession {
     this.activeSettings = settings
     this.displayMode = overrideMode ?? settings.displayMode
     this.mainContentOnly = overrideMainContentOnly ?? settings.mainContentOnly
-    this.lastRouteKey = normalizeRouteIdentity(globalThis.location?.href ?? "")
+    const currentHref = globalThis.location?.href ?? ""
+    this.lastObservedHref = currentHref
+    this.lastRouteKey = normalizeRouteIdentity(currentHref)
+    this.ensureRouteAndRootGuard([])
 
     const skip = getPageSkipReason(globalThis.location, settings.skipRules)
     if (skip) {
@@ -521,10 +595,12 @@ export class PageTranslatorSession {
     this.skippedReason = null
     this.lastError = null
     this.abortedByError = false
+    this.initialPassCompleted = false
+    this.activeSubtreePasses = 0
     this.translatedCount = 0
     this.pendingCount = 0
     this.status = "translating"
-    this.attachRouteAndRootGuard(roots)
+    this.ensureRouteAndRootGuard(roots)
     this.notifyBackgroundState()
 
     void this.runTranslationPass(roots, settings, token)
@@ -564,6 +640,7 @@ export class PageTranslatorSession {
     await this.translateSubtrees(roots, token)
 
     if (token !== this.runToken) return
+    this.initialPassCompleted = true
     if (this.abortedByError) {
       this.pendingCount = 0
       this.status = "error"
@@ -573,14 +650,17 @@ export class PageTranslatorSession {
     if (settings.autoTranslateDynamic) {
       this.dynamicObserver.observe(roots)
     }
-    this.status = this.lastError && this.translatedCount === 0 ? "error" : "translated"
+    if (this.activeSubtreePasses === 0 && this.pendingCount === 0) {
+      this.status = this.lastError && this.translatedCount === 0 ? "error" : "translated"
+    }
     this.notifyBackgroundState()
   }
 
   private findTrackedContainer(el: Element): Element | null {
     let cur: Element | null = el
     while (cur && cur !== document.body && cur !== document.documentElement) {
-      if (this.containerLengths.has(cur)) return cur
+      if (this.containerSignatures.has(cur)) return cur
+      if (isBlockBoundaryElement(cur, this.styleCache)) return null
       cur = getParentOrShadowHost(cur)
     }
     return null
@@ -597,7 +677,9 @@ export class PageTranslatorSession {
       this.claimedNodes.add(node)
       tracked.add(node)
     }
-    this.containerLengths.set(container, measureContainerTextLength(container))
+    const measured = measureContainerTextSignature(container)
+    this.containerSignatures.set(container, measured.signature)
+    this.dynamicObserver.recordSettledLength(container, measured.length, measured.signature)
   }
 
   private releaseContainerTracking(container: Element): void {
@@ -611,7 +693,12 @@ export class PageTranslatorSession {
     for (const child of Array.from(container.childNodes)) {
       this.claimedNodes.delete(child)
     }
-    this.containerLengths.delete(container)
+    const prevUnits = this.containerUnitCounts.get(container) ?? 0
+    if (prevUnits > 0) {
+      this.translatedCount = Math.max(0, this.translatedCount - prevUnits)
+      this.containerUnitCounts.delete(container)
+    }
+    this.containerSignatures.delete(container)
     this.trackedContainers.delete(container)
     this.containerVersions.set(container, (this.containerVersions.get(container) ?? 0) + 1)
   }
@@ -627,13 +714,13 @@ export class PageTranslatorSession {
       if (seen.has(target)) continue
       seen.add(target)
 
-      const prevLen = this.containerLengths.get(target)
-      if (prevLen !== undefined) {
-        const currentLen = measureContainerTextLength(target)
-        if (currentLen !== prevLen) {
+      const prevSig = this.containerSignatures.get(target)
+      if (prevSig !== undefined) {
+        const currentSig = measureContainerTextSignature(target).signature
+        if (currentSig !== prevSig) {
           const affected = new Set<Element>([target])
           for (const tracked of this.trackedContainers) {
-            if (tracked === target || target.contains(tracked)) {
+            if (isShadowIncludingInclusiveDescendant(target, tracked)) {
               affected.add(tracked)
             }
           }
@@ -660,6 +747,27 @@ export class PageTranslatorSession {
 
   async translateSubtrees(roots: Element[], explicitToken?: number): Promise<void> {
     const token = explicitToken ?? this.runToken
+    this.activeSubtreePasses += 1
+    try {
+      await this.executeTranslateSubtrees(roots, token)
+    } finally {
+      if (token === this.runToken) {
+        this.activeSubtreePasses = Math.max(0, this.activeSubtreePasses - 1)
+        if (
+          !this.abortedByError &&
+          this.initialPassCompleted &&
+          this.activeSubtreePasses === 0 &&
+          this.pendingCount === 0 &&
+          this.status === "translating"
+        ) {
+          this.status = this.lastError && this.translatedCount === 0 ? "error" : "translated"
+          this.notifyBackgroundState()
+        }
+      }
+    }
+  }
+
+  private async executeTranslateSubtrees(roots: Element[], token: number): Promise<void> {
     const collectionResult = await this.enqueueCollection(async () => {
       const settings = this.activeSettings
       if (!settings || this.status === "idle" || token !== this.runToken || this.abortedByError) {
@@ -968,10 +1076,15 @@ export class PageTranslatorSession {
                     styleCache: this.styleCache,
                   }),
               )
+              if (!swapOutcome.rendered) continue
               if (!swapOutcome.usedFallbackBilingual) {
-                const postSwapLen = measureContainerTextLength(entry.unit.container)
-                this.containerLengths.set(entry.unit.container, postSwapLen)
-                this.dynamicObserver.recordSettledLength(entry.unit.container, postSwapLen)
+                const postSwap = measureContainerTextSignature(entry.unit.container)
+                this.containerSignatures.set(entry.unit.container, postSwap.signature)
+                this.dynamicObserver.recordSettledLength(
+                  entry.unit.container,
+                  postSwap.length,
+                  postSwap.signature,
+                )
               }
             } else {
               if (isUnchangedTranslation(entry.item.text, out)) {
@@ -989,6 +1102,10 @@ export class PageTranslatorSession {
             }
             this.stabilityTracker.markTranslated(entry.unit.container)
             this.translatedCount += 1
+            this.containerUnitCounts.set(
+              entry.unit.container,
+              (this.containerUnitCounts.get(entry.unit.container) ?? 0) + 1,
+            )
           }
         } catch (err) {
           if (token === this.runToken && !this.abortedByError) {

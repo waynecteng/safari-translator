@@ -57,12 +57,29 @@ const inputStyle = {
 
 export function OptionsApp() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS)
+  const [disabledHostsText, setDisabledHostsText] = useState(() =>
+    DEFAULT_SETTINGS.skipRules.disabledHosts.join("\n"),
+  )
+  const [excludeSelectorsText, setExcludeSelectorsText] = useState(() =>
+    DEFAULT_SETTINGS.skipRules.excludeSelectors.join("\n"),
+  )
   const [cacheStats, setCacheStats] = useState<CacheStatsResponse>({ entryCount: 0, approxBytes: 0 })
   const [saveNotice, setSaveNotice] = useState<string | null>(null)
   const [saveError, setSaveError] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<string | null>(null)
   const [testing, setTesting] = useState(false)
   const dirtyKeysRef = useRef<Set<keyof AppSettings>>(new Set())
+  const disabledHostsTextRef = useRef(disabledHostsText)
+  const excludeSelectorsTextRef = useRef(excludeSelectorsText)
+
+  function syncSkipTextDrafts(next: AppSettings): void {
+    const hostsRaw = next.skipRules.disabledHosts.join("\n")
+    const exclRaw = next.skipRules.excludeSelectors.join("\n")
+    disabledHostsTextRef.current = hostsRaw
+    excludeSelectorsTextRef.current = exclRaw
+    setDisabledHostsText(hostsRaw)
+    setExcludeSelectorsText(exclRaw)
+  }
 
   function updateField<K extends keyof AppSettings>(key: K, value: AppSettings[K]): void {
     dirtyKeysRef.current.add(key)
@@ -70,10 +87,22 @@ export function OptionsApp() {
     setSettings((prev) => ({ ...prev, [key]: value }))
   }
 
+  function modifyField<K extends keyof AppSettings>(
+    key: K,
+    updater: (prev: AppSettings) => AppSettings[K],
+  ): void {
+    dirtyKeysRef.current.add(key)
+    setSaveError(null)
+    setSettings((prev) => ({ ...prev, [key]: updater(prev) }))
+  }
+
   useEffect(() => {
     void loadAll()
     return addStorageChangeListener(STORAGE_SETTINGS_KEY, (nextRaw) => {
       const incoming = parseStoredSettings(nextRaw)
+      if (!dirtyKeysRef.current.has("skipRules")) {
+        syncSkipTextDrafts(incoming)
+      }
       setSettings((prev) => mergeSettingsUpdates(incoming, prev, dirtyKeysRef.current))
     })
   }, [])
@@ -84,14 +113,28 @@ export function OptionsApp() {
       sendRuntimeMessage<unknown>({ type: "UI_GET_CACHE_STATS" }),
     ])
     dirtyKeysRef.current.clear()
-    setSettings(parseStoredSettings(rawSettings))
+    const parsedSettings = parseStoredSettings(rawSettings)
+    setSettings(parsedSettings)
+    syncSkipTextDrafts(parsedSettings)
     const parsedStats = CacheStatsResponseSchema.safeParse(rawStats)
     if (parsedStats.success) setCacheStats(parsedStats.data)
   }
 
+  function buildNormalizedDraft(base: AppSettings): AppSettings {
+    if (!dirtyKeysRef.current.has("skipRules")) return base
+    return {
+      ...base,
+      skipRules: {
+        ...base.skipRules,
+        disabledHosts: parseLineList(disabledHostsTextRef.current),
+        excludeSelectors: parseLineList(excludeSelectorsTextRef.current),
+      },
+    }
+  }
+
   async function handleSave(): Promise<void> {
     setSaveError(null)
-    const precheck = validateSettingsDraft(settings)
+    const precheck = validateSettingsDraft(buildNormalizedDraft(settings))
     if (!precheck.ok) {
       setSaveError(precheck.error)
       return
@@ -118,12 +161,13 @@ export function OptionsApp() {
     }
     dirtyKeysRef.current.clear()
     setSettings(validated.data)
+    syncSkipTextDrafts(validated.data)
     setSaveNotice("设置已保存")
     setTimeout(() => setSaveNotice(null), 2000)
   }
 
   async function handleTestEngine(): Promise<void> {
-    const validated = validateSettingsDraft(settings)
+    const validated = validateSettingsDraft(buildNormalizedDraft(settings))
     if (!validated.ok) {
       setTestResult(`失败: ${validated.error}`)
       return
@@ -316,9 +360,10 @@ export function OptionsApp() {
           <input
             style={inputStyle}
             value={settings.openai.baseUrl}
-            onInput={(e) =>
-              updateField("openai", { ...settings.openai, baseUrl: e.currentTarget.value })
-            }
+            onInput={(e) => {
+              const baseUrl = e.currentTarget.value
+              modifyField("openai", (prev) => ({ ...prev.openai, baseUrl }))
+            }}
           />
         </label>
 
@@ -328,9 +373,10 @@ export function OptionsApp() {
             <input
               style={inputStyle}
               value={settings.openai.model}
-              onInput={(e) =>
-                updateField("openai", { ...settings.openai, model: e.currentTarget.value })
-              }
+              onInput={(e) => {
+                const model = e.currentTarget.value
+                modifyField("openai", (prev) => ({ ...prev.openai, model }))
+              }}
             />
           </label>
           <label>
@@ -339,9 +385,10 @@ export function OptionsApp() {
               type="password"
               style={inputStyle}
               value={settings.openai.apiKey}
-              onInput={(e) =>
-                updateField("openai", { ...settings.openai, apiKey: e.currentTarget.value })
-              }
+              onInput={(e) => {
+                const apiKey = e.currentTarget.value
+                modifyField("openai", (prev) => ({ ...prev.openai, apiKey }))
+              }}
             />
           </label>
         </div>
@@ -350,12 +397,10 @@ export function OptionsApp() {
           <input
             type="checkbox"
             checked={settings.openai.disableThinking}
-            onChange={(e) =>
-              updateField("openai", {
-                ...settings.openai,
-                disableThinking: e.currentTarget.checked,
-              })
-            }
+            onChange={(e) => {
+              const disableThinking = e.currentTarget.checked
+              modifyField("openai", (prev) => ({ ...prev.openai, disableThinking }))
+            }}
           />
           <span>禁用模型思考模式 (think: false，避免长耗时超时)</span>
         </label>
@@ -374,13 +419,21 @@ export function OptionsApp() {
           <textarea
             rows={3}
             style={inputStyle}
-            value={settings.skipRules.disabledHosts.join("\n")}
-            onInput={(e) =>
-              updateField("skipRules", {
-                ...settings.skipRules,
-                disabledHosts: parseLineList(e.currentTarget.value),
-              })
-            }
+            value={disabledHostsText}
+            onInput={(e) => {
+              const raw = e.currentTarget.value
+              disabledHostsTextRef.current = raw
+              setDisabledHostsText(raw)
+              modifyField("skipRules", (prev) => ({
+                ...prev.skipRules,
+                disabledHosts: parseLineList(raw),
+              }))
+            }}
+            onBlur={() => {
+              const normalized = parseLineList(disabledHostsTextRef.current).join("\n")
+              disabledHostsTextRef.current = normalized
+              setDisabledHostsText(normalized)
+            }}
           />
         </label>
         <label>
@@ -388,13 +441,21 @@ export function OptionsApp() {
           <textarea
             rows={4}
             style={inputStyle}
-            value={settings.skipRules.excludeSelectors.join("\n")}
-            onInput={(e) =>
-              updateField("skipRules", {
-                ...settings.skipRules,
-                excludeSelectors: parseLineList(e.currentTarget.value),
-              })
-            }
+            value={excludeSelectorsText}
+            onInput={(e) => {
+              const raw = e.currentTarget.value
+              excludeSelectorsTextRef.current = raw
+              setExcludeSelectorsText(raw)
+              modifyField("skipRules", (prev) => ({
+                ...prev.skipRules,
+                excludeSelectors: parseLineList(raw),
+              }))
+            }}
+            onBlur={() => {
+              const normalized = parseLineList(excludeSelectorsTextRef.current).join("\n")
+              excludeSelectorsTextRef.current = normalized
+              setExcludeSelectorsText(normalized)
+            }}
           />
         </label>
       </section>

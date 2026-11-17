@@ -174,7 +174,12 @@ function verifyDistArtifacts() {
   for (const file of allFiles) {
     const stat = fs.statSync(file)
     totalBytes += stat.size
-    if (file.endsWith(".js") || file.endsWith(".css")) {
+    if (
+      file.endsWith(".js") ||
+      file.endsWith(".css") ||
+      file.endsWith(".html") ||
+      file.endsWith(".json")
+    ) {
       const code = fs.readFileSync(file, "utf8")
       assertPureAscii(code, path.relative(DIST_DIR, file))
       if (

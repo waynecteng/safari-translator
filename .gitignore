@@ -5,6 +5,7 @@ node_modules/
 dist/
 build/
 DerivedData/
+.st-userscript-stash-*
 
 # OS metadata
 .DS_Store
@@ -34,6 +35,6 @@ DerivedData/
 *.local.*
 !.env.example
 !.env.*.example
-data/
+/data/
 *.db
 *.sqlite*

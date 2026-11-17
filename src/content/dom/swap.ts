@@ -26,6 +26,8 @@ export type AppliedSwap = {
   slots: SwapSlot[]
 }
 
+const NON_PROSE_DROP_SELECTOR = "script, style, noscript, template, iframe, object, embed"
+
 const ALLOWED_INLINE_TAGS = new Set([
   "SPAN",
   "A",
@@ -152,9 +154,7 @@ export function applySwapPlan(plan: SwapPlan, translatedOutput: string): SwapApp
   }
 
   // Remove non-prose executable/style blocks completely, then unwrap other hallucinated inline tags
-  for (const drop of Array.from(
-    container.querySelectorAll("script, style, noscript, template, iframe, object, embed"),
-  )) {
+  for (const drop of Array.from(container.querySelectorAll(NON_PROSE_DROP_SELECTOR))) {
     drop.remove()
   }
   for (const el of Array.from(container.querySelectorAll("*"))) {
@@ -288,13 +288,17 @@ export function extractFallbackBilingualInput(
   payload: ExtractedUnitPayload,
 ): { text: string; payload: ExtractedUnitPayload } {
   if (typeof DOMParser === "undefined" || !/<\/?[a-z]/i.test(rawOutput)) {
-    return { text: rawOutput, payload }
+    return { text: rawOutput.trim(), payload: { ...payload, atoms: [] } }
   }
 
   const doc = new DOMParser().parseFromString(`<div>${rawOutput}</div>`, "text/html")
   const container = doc.body.firstElementChild
   if (!container) {
     return { text: rawOutput, payload: { ...payload, atoms: [] } }
+  }
+
+  for (const drop of Array.from(container.querySelectorAll(NON_PROSE_DROP_SELECTOR))) {
+    drop.remove()
   }
 
   const atomNodes = Array.from(container.querySelectorAll("[data-st-a]"))

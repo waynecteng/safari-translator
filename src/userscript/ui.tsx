@@ -339,6 +339,12 @@ interface UserscriptAppProps {
 function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
   const [settings, setSettings] = useState<AppSettings>(() => store.getSettingsSync())
   const [draft, setDraft] = useState<AppSettings>(() => store.getSettingsSync())
+  const [disabledHostsText, setDisabledHostsText] = useState(() =>
+    store.getSettingsSync().skipRules.disabledHosts.join("\n"),
+  )
+  const [excludeSelectorsText, setExcludeSelectorsText] = useState(() =>
+    store.getSettingsSync().skipRules.excludeSelectors.join("\n"),
+  )
   const [uiPrefs, setUiPrefs] = useState(() => store.getUiPrefsSync())
   const [topPx, setTopPx] = useState(() => clampCapsuleTop(store.getUiPrefsSync().topPx))
   const [panelOpen, setPanelOpen] = useState(false)
@@ -353,6 +359,17 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
 
   const settingsDirtyRef = useRef(false)
   const busyRef = useRef(false)
+  const disabledHostsTextRef = useRef(disabledHostsText)
+  const excludeSelectorsTextRef = useRef(excludeSelectorsText)
+
+  function syncSkipTextDrafts(next: AppSettings): void {
+    const hostsRaw = next.skipRules.disabledHosts.join("\n")
+    const exclRaw = next.skipRules.excludeSelectors.join("\n")
+    disabledHostsTextRef.current = hostsRaw
+    excludeSelectorsTextRef.current = exclRaw
+    setDisabledHostsText(hostsRaw)
+    setExcludeSelectorsText(exclRaw)
+  }
 
   controllerRef.current = {
     notifySnapshot: (next) => setSnapshot(next),
@@ -366,6 +383,7 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
       setSettings(nextSettings)
       if (!settingsDirtyRef.current) {
         setDraft(nextSettings)
+        syncSkipTextDrafts(nextSettings)
       }
       setUiPrefs(nextPrefs)
       setTopPx(clampCapsuleTop(nextPrefs.topPx))
@@ -469,8 +487,24 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
     setDraft((prev) => ({ ...prev, [key]: value }))
   }
 
+  function modifyDraft(updater: (prev: AppSettings) => AppSettings): void {
+    settingsDirtyRef.current = true
+    setDraft(updater)
+  }
+
+  function buildNormalizedDraft(base: AppSettings): AppSettings {
+    return {
+      ...base,
+      skipRules: {
+        ...base.skipRules,
+        disabledHosts: parseLineList(disabledHostsTextRef.current),
+        excludeSelectors: parseLineList(excludeSelectorsTextRef.current),
+      },
+    }
+  }
+
   async function handleSaveSettings(): Promise<void> {
-    const validated = validateSettingsDraft(draft)
+    const validated = validateSettingsDraft(buildNormalizedDraft(draft))
     if (!validated.ok) {
       setSaveNotice({
         ok: false,
@@ -482,23 +516,33 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
     settingsDirtyRef.current = false
     setSettings(saved)
     setDraft(saved)
+    syncSkipTextDrafts(saved)
     setSaveNotice({ ok: true, text: "设置已跨站保存" })
-    setTimeout(() => setSaveNotice(null), 2000)
+    setTimeout(() => setSaveNotice((prev) => (prev?.ok ? null : prev)), 2000)
     if (
       snapshot.status === "translated" ||
       snapshot.status === "translating" ||
+      snapshot.status === "error" ||
+      snapshot.lastError !== null ||
       snapshot.skippedReason !== null
     ) {
       const nextSnap = await actions.setEngine()
       setSnapshot(actions.getSnapshot() ?? nextSnap)
+    } else {
+      setSnapshot(actions.getSnapshot())
     }
   }
 
   async function handleTestEngine(): Promise<void> {
+    const validated = validateSettingsDraft(buildNormalizedDraft(draft))
+    if (!validated.ok) {
+      setTestResult({ ok: false, text: `失败: ${validated.error}` })
+      return
+    }
     setTesting(true)
     setTestResult({ ok: true, text: "正在发送测试请求..." })
     try {
-      const res = await actions.testEngine(draft)
+      const res = await actions.testEngine(validated.data)
       if (res.ok) {
         setTestResult({ ok: true, text: `成功 (${res.latencyMs}ms): ${res.translated ?? ""}` })
       } else {
@@ -604,7 +648,9 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
                   setSettingsOpen((prev) => {
                     if (!prev) {
                       settingsDirtyRef.current = false
-                      setDraft(store.getSettingsSync())
+                      const fresh = store.getSettingsSync()
+                      setDraft(fresh)
+                      syncSkipTextDrafts(fresh)
                     }
                     return !prev
                   })
@@ -724,9 +770,10 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
                 <input
                   class="st-input"
                   value={draft.openai.baseUrl}
-                  onInput={(e) =>
-                    updateDraft("openai", { ...draft.openai, baseUrl: e.currentTarget.value })
-                  }
+                  onInput={(e) => {
+                    const baseUrl = e.currentTarget.value
+                    modifyDraft((prev) => ({ ...prev, openai: { ...prev.openai, baseUrl } }))
+                  }}
                 />
               </label>
 
@@ -736,9 +783,10 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
                   <input
                     class="st-input"
                     value={draft.openai.model}
-                    onInput={(e) =>
-                      updateDraft("openai", { ...draft.openai, model: e.currentTarget.value })
-                    }
+                    onInput={(e) => {
+                      const model = e.currentTarget.value
+                      modifyDraft((prev) => ({ ...prev, openai: { ...prev.openai, model } }))
+                    }}
                   />
                 </label>
                 <label>
@@ -747,9 +795,10 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
                     type="password"
                     class="st-input"
                     value={draft.openai.apiKey}
-                    onInput={(e) =>
-                      updateDraft("openai", { ...draft.openai, apiKey: e.currentTarget.value })
-                    }
+                    onInput={(e) => {
+                      const apiKey = e.currentTarget.value
+                      modifyDraft((prev) => ({ ...prev, openai: { ...prev.openai, apiKey } }))
+                    }}
                   />
                 </label>
               </div>
@@ -758,7 +807,10 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
                 label="禁用思考模式 (think: false)"
                 checked={draft.openai.disableThinking}
                 onChange={(checked) =>
-                  updateDraft("openai", { ...draft.openai, disableThinking: checked })
+                  modifyDraft((prev) => ({
+                    ...prev,
+                    openai: { ...prev.openai, disableThinking: checked },
+                  }))
                 }
               />
 
@@ -784,13 +836,24 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
                 <span class="st-field-label">永不翻译域名（每行一个）</span>
                 <textarea
                   class="st-textarea"
-                  value={draft.skipRules.disabledHosts.join("\n")}
-                  onInput={(e) =>
-                    updateDraft("skipRules", {
-                      ...draft.skipRules,
-                      disabledHosts: parseLineList(e.currentTarget.value),
-                    })
-                  }
+                  value={disabledHostsText}
+                  onInput={(e) => {
+                    const raw = e.currentTarget.value
+                    disabledHostsTextRef.current = raw
+                    setDisabledHostsText(raw)
+                    modifyDraft((prev) => ({
+                      ...prev,
+                      skipRules: {
+                        ...prev.skipRules,
+                        disabledHosts: parseLineList(raw),
+                      },
+                    }))
+                  }}
+                  onBlur={() => {
+                    const normalized = parseLineList(disabledHostsTextRef.current).join("\n")
+                    disabledHostsTextRef.current = normalized
+                    setDisabledHostsText(normalized)
+                  }}
                 />
               </label>
 
@@ -798,13 +861,24 @@ function UserscriptApp({ store, actions, controllerRef }: UserscriptAppProps) {
                 <span class="st-field-label">排除 CSS 选择器（每行一个）</span>
                 <textarea
                   class="st-textarea"
-                  value={draft.skipRules.excludeSelectors.join("\n")}
-                  onInput={(e) =>
-                    updateDraft("skipRules", {
-                      ...draft.skipRules,
-                      excludeSelectors: parseLineList(e.currentTarget.value),
-                    })
-                  }
+                  value={excludeSelectorsText}
+                  onInput={(e) => {
+                    const raw = e.currentTarget.value
+                    excludeSelectorsTextRef.current = raw
+                    setExcludeSelectorsText(raw)
+                    modifyDraft((prev) => ({
+                      ...prev,
+                      skipRules: {
+                        ...prev.skipRules,
+                        excludeSelectors: parseLineList(raw),
+                      },
+                    }))
+                  }}
+                  onBlur={() => {
+                    const normalized = parseLineList(excludeSelectorsTextRef.current).join("\n")
+                    excludeSelectorsTextRef.current = normalized
+                    setExcludeSelectorsText(normalized)
+                  }}
                 />
               </label>
 

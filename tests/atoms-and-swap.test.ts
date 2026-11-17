@@ -81,9 +81,9 @@ describe("inline atoms extraction and audit", () => {
     expect(payload.requestText).toContain("npm test")
   })
 
-  it("strips id and inline on* event handler attributes from cloned atoms", () => {
+  it("strips id, inline on* handlers, and dangerous javascript:/data:text/html URLs from cloned atoms", () => {
     const { unit } = buildUnit(
-      'Click <span class="notranslate" id="badge-1" onclick="evil()"><img id="logo-1" src="x.png" onload="track()" onerror="fail()"></span> now.',
+      'Click <span class="notranslate" id="badge-1" onclick="evil()"><a href=" \tJaVaScRiPt:alert(1)" xlink:href="vbscript:msgbox(1)">bad</a><a href="https://example.com/docs">safe</a><svg><use href="javascript:xss()" xlink:href="data:text/html,<script>1</script>"></use></svg><img id="logo-1" src="x.png" onload="track()" onerror="fail()"></span> now.',
     )
     const payload = extractInlineAtomPayload(unit.nodes, DEFAULT_SETTINGS.skipRules)
     const restored = restoreInlineAtoms("现在点击 {{0}}。", payload)
@@ -92,6 +92,13 @@ describe("inline atoms extraction and audit", () => {
       const clone = restored.parts[1].element
       expect(clone.hasAttribute("id")).toBe(false)
       expect(clone.hasAttribute("onclick")).toBe(false)
+      const anchors = clone.querySelectorAll("a")
+      expect(anchors[0]?.hasAttribute("href")).toBe(false)
+      expect(anchors[0]?.hasAttribute("xlink:href")).toBe(false)
+      expect(anchors[1]?.getAttribute("href")).toBe("https://example.com/docs")
+      const useEl = clone.querySelector("use")!
+      expect(useEl.hasAttribute("href")).toBe(false)
+      expect(useEl.hasAttribute("xlink:href")).toBe(false)
       const img = clone.querySelector("img")!
       expect(img.hasAttribute("id")).toBe(false)
       expect(img.hasAttribute("onload")).toBe(false)
@@ -269,6 +276,18 @@ describe("in-place swap plan verification and revert", () => {
       expect(cleanRes.ok).toBe(true)
       expect(atomP.textContent).not.toContain("evil()")
       expect(atomP.textContent).not.toContain(".x{}")
+
+      // 4) Reordered fallback to bilingual ALSO strips hallucinated <script>/<style>/<template>/<noscript>
+      const reorderedWithScriptAndStyle =
+        '<style>.leak{color:red}</style><script>alert(1)</script><noscript>nojs</noscript><template>tpl</template><span data-st-s="2">Safari</span><span data-st-s="1"> 的 </span><span data-st-s="0">文档</span>'
+      expect(applySwapPlan(linkPlan, reorderedWithScriptAndStyle)).toEqual({
+        ok: false,
+        reason: "reordered-slots",
+      })
+      const cleanFallback = extractFallbackBilingualInput(reorderedWithScriptAndStyle, linkPayload)
+      expect(cleanFallback.text).toBe("Safari 的 文档")
+      expect(cleanFallback.text).not.toContain(".leak")
+      expect(cleanFallback.text).not.toContain("alert(1)")
     } finally {
       vi.unstubAllGlobals()
     }
