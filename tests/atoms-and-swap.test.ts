@@ -105,6 +105,24 @@ describe("inline atoms extraction and audit", () => {
       expect(img.hasAttribute("onerror")).toBe(false)
     }
   })
+
+  it("strips dangerous URLs obfuscated with embedded tabs, CR/LF newlines, or control characters per WHATWG URL rules", () => {
+    const { unit } = buildUnit(
+      'Open <span class="notranslate"><a href="java\tscript:alert(1)" xlink:href="vb\nscript:msgbox(1)">a1</a><a href="java\r\nscript:evil()" formaction=" \tdata:\ntext/html;base64,PHNjcmlwdD4xPC9zY3JpcHQ+">a2</a><a href="https://example.com/safe">ok</a></span> here.',
+    )
+    const payload = extractInlineAtomPayload(unit.nodes, DEFAULT_SETTINGS.skipRules)
+    const restored = restoreInlineAtoms("打开 {{0}}。", payload)
+    expect(restored.ok).toBe(true)
+    if (restored.ok && restored.parts[1]?.kind === "atom") {
+      const clone = restored.parts[1].element
+      const anchors = clone.querySelectorAll("a")
+      expect(anchors[0]?.hasAttribute("href")).toBe(false)
+      expect(anchors[0]?.hasAttribute("xlink:href")).toBe(false)
+      expect(anchors[1]?.hasAttribute("href")).toBe(false)
+      expect(anchors[1]?.hasAttribute("formaction")).toBe(false)
+      expect(anchors[2]?.getAttribute("href")).toBe("https://example.com/safe")
+    }
+  })
 })
 
 describe("in-place swap plan verification and revert", () => {
