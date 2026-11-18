@@ -1,6 +1,10 @@
 import type { SkipRules } from "@/shared/schema"
-import { isRenderableAtom, type ExtractedUnitPayload } from "./atoms"
-import { isInlineAtomElement, type StyleCache } from "./filter"
+import { isRenderableAtom, sanitizeAtomClone, type ExtractedUnitPayload } from "./atoms"
+import {
+  isInlineAtomElement,
+  isShadowIncludingInclusiveDescendant,
+  type StyleCache,
+} from "./filter"
 import type { TranslationUnit } from "./traversal"
 
 export interface SwapSlot {
@@ -16,6 +20,8 @@ export type SwapSequenceToken =
 export interface SwapPlan {
   unitId: string
   slots: SwapSlot[]
+  container?: Element
+  wasConnected?: boolean
   atomCount?: number
   expectedSequence?: readonly SwapSequenceToken[]
   requestText: string
@@ -87,7 +93,7 @@ export function buildSwapPlan(
       if (!isRenderableAtom(el)) return
       atomCount += 1
       expectedSequence.push({ kind: "atom", index: atomCount })
-      const rawAtom = (el.textContent ?? "").trim()
+      const rawAtom = (sanitizeAtomClone(el).textContent ?? "").trim()
       htmlParts.push(`<code translate="no" data-st-a="${atomCount}">${escapeHtml(rawAtom)}</code>`)
       return
     }
@@ -105,6 +111,8 @@ export function buildSwapPlan(
     return {
       unitId: unit.id,
       slots,
+      container: unit.container,
+      wasConnected: unit.container.isConnected,
       atomCount: 0,
       expectedSequence,
       requestText: slots[0]!.originalValue,
@@ -115,6 +123,8 @@ export function buildSwapPlan(
   return {
     unitId: unit.id,
     slots,
+    container: unit.container,
+    wasConnected: unit.container.isConnected,
     atomCount,
     expectedSequence,
     requestText: htmlParts.join(""),
@@ -126,6 +136,21 @@ export type SwapApplyResult =
   | { ok: true; applied: AppliedSwap }
   | { ok: false; reason: string }
 
+function hasStaleSwapSlots(plan: SwapPlan): boolean {
+  const checkConnected = plan.wasConnected ?? plan.container === undefined
+  for (const slot of plan.slots) {
+    if (slot.textNode.nodeValue !== slot.originalValue) return true
+    if (checkConnected && !slot.textNode.isConnected) return true
+    if (
+      plan.container &&
+      !isShadowIncludingInclusiveDescendant(plan.container, slot.textNode)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 /**
  * Parses engine HTML output in an inert document (`DOMParser`), rejects missing/duplicate
  * slot indices or collapsed translations (`Cqe`-style sanity check), strips hallucinated tags,
@@ -134,6 +159,10 @@ export type SwapApplyResult =
 export function applySwapPlan(plan: SwapPlan, translatedOutput: string): SwapApplyResult {
   if (plan.slots.length === 0) {
     return { ok: false, reason: "empty-swap-plan" }
+  }
+
+  if (hasStaleSwapSlots(plan)) {
+    return { ok: false, reason: "stale-slot" }
   }
 
   if (plan.format === "text" && plan.slots.length === 1) {

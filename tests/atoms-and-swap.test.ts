@@ -1,8 +1,16 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest"
 import { DEFAULT_SETTINGS } from "@/shared/config"
-import { extractInlineAtomPayload, restoreInlineAtoms } from "@/content/dom/atoms"
-import { BILINGUAL_WRAPPER_CLASS, createStyleCache } from "@/content/dom/filter"
+import {
+  extractInlineAtomPayload,
+  restoreInlineAtoms,
+  sanitizeAtomClone,
+} from "@/content/dom/atoms"
+import {
+  BILINGUAL_WRAPPER_CLASS,
+  createStyleCache,
+  isInlineAtomElement,
+} from "@/content/dom/filter"
 import { RenderManager } from "@/content/dom/render"
 import {
   applySwapPlan,
@@ -10,7 +18,7 @@ import {
   extractFallbackBilingualInput,
   restoreSwapPlan,
 } from "@/content/dom/swap"
-import type { TranslationUnit } from "@/content/dom/traversal"
+import { collectTranslationUnits, type TranslationUnit } from "@/content/dom/traversal"
 
 function buildUnit(html: string): { p: HTMLElement; unit: TranslationUnit } {
   const host = document.createElement("div")
@@ -122,6 +130,54 @@ describe("inline atoms extraction and audit", () => {
       expect(anchors[1]?.hasAttribute("formaction")).toBe(false)
       expect(anchors[2]?.getAttribute("href")).toBe("https://example.com/safe")
     }
+  })
+
+  it("blocks script/style/textarea/form/media notranslate tags from InlineAtom extraction while preserving svg/math/mjx-container", async () => {
+    const host = document.createElement("div")
+    host.innerHTML = `
+      <div id="mixed">
+        Read carefully
+        <script translate="no">window.__SECRET = "s3cr3t";</script>
+        <style class="notranslate">.leak { color: red; }</style>
+        <textarea translate="no">Private draft note</textarea>
+        <input class="notranslate" value="secret-input" />
+        <iframe class="notranslate" src="https://example.com/frame"></iframe>
+        with <svg id="ic" viewBox="0 0 10 10"><path d="M0 0L5 5"/></svg>
+        and <math id="m1"><mi>x</mi></math>
+        plus <mjx-container id="mjx"><mi>y</mi></mjx-container>
+        today.
+      </div>
+    `
+    const mixed = host.querySelector("#mixed")!
+    const rules = DEFAULT_SETTINGS.skipRules
+
+    expect(isInlineAtomElement(mixed.querySelector("script")!, rules)).toBe(false)
+    expect(isInlineAtomElement(mixed.querySelector("style")!, rules)).toBe(false)
+    expect(isInlineAtomElement(mixed.querySelector("textarea")!, rules)).toBe(false)
+    expect(isInlineAtomElement(mixed.querySelector("input")!, rules)).toBe(false)
+    expect(isInlineAtomElement(mixed.querySelector("iframe")!, rules)).toBe(false)
+    expect(isInlineAtomElement(mixed.querySelector("#ic")!, rules)).toBe(true)
+    expect(isInlineAtomElement(mixed.querySelector("#m1")!, rules)).toBe(true)
+    expect(isInlineAtomElement(mixed.querySelector("#mjx")!, rules)).toBe(true)
+
+    expect(sanitizeAtomClone(mixed.querySelector("script")!).tagName).toBe("SPAN")
+    expect(sanitizeAtomClone(mixed.querySelector("textarea")!).textContent).toBe("")
+
+    const collected = await collectTranslationUnits({ root: mixed, rules })
+    for (const unit of collected.units) {
+      const payload = extractInlineAtomPayload(unit.nodes, rules)
+      expect(payload.atoms.map((a) => a.tagName)).not.toContain("SCRIPT")
+      expect(payload.atoms.map((a) => a.tagName)).not.toContain("STYLE")
+      expect(payload.atoms.map((a) => a.tagName)).not.toContain("TEXTAREA")
+      const swap = buildSwapPlan(unit, rules)
+      expect(swap.requestText).not.toContain("s3cr3t")
+      expect(swap.requestText).not.toContain("Private draft note")
+      expect(swap.requestText).not.toContain(".leak")
+    }
+    const allAtoms = collected.units.flatMap(
+      (u) => extractInlineAtomPayload(u.nodes, rules).atoms.map((a) => a.tagName.toUpperCase()),
+    )
+    expect(allAtoms).toEqual(["SVG", "MATH", "MJX-CONTAINER"])
   })
 })
 
@@ -306,6 +362,24 @@ describe("in-place swap plan verification and revert", () => {
       expect(cleanFallback.text).toBe("Safari 的 文档")
       expect(cleanFallback.text).not.toContain(".leak")
       expect(cleanFallback.text).not.toContain("alert(1)")
+
+      // 5) Stale-slot guard: mutated or detached text nodes return reason "stale-slot" and NEVER mount stale bilingual fallback
+      const { p: staleP, unit: staleUnit } = buildUnit("Hello")
+      document.body.appendChild(staleP)
+      const stalePlan = buildSwapPlan(staleUnit, DEFAULT_SETTINGS.skipRules)
+      staleP.firstChild!.nodeValue = "Hello world, complete streamed sentence."
+      expect(applySwapPlan(stalePlan, "你好")).toEqual({ ok: false, reason: "stale-slot" })
+      const staleManager = new RenderManager()
+      const staleCommit = staleManager.commitSwap({
+        unit: staleUnit,
+        apply: () => applySwapPlan(stalePlan, "你好"),
+        fallbackPayload: extractInlineAtomPayload(staleUnit.nodes, DEFAULT_SETTINGS.skipRules),
+        translatedFallbackText: "你好",
+        styleCache: createStyleCache(),
+      })
+      expect(staleCommit).toEqual({ rendered: false, usedFallbackBilingual: false })
+      expect(staleP.textContent).toBe("Hello world, complete streamed sentence.")
+      expect(staleP.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)).toBeNull()
     } finally {
       vi.unstubAllGlobals()
     }

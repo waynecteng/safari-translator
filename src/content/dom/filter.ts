@@ -109,13 +109,68 @@ export interface StyleCache {
   get(el: Element): CSSStyleDeclaration
 }
 
+function safeGetComputedStyle(el: Element): CSSStyleDeclaration | undefined {
+  if (typeof globalThis.getComputedStyle !== "function") return undefined
+  try {
+    return globalThis.getComputedStyle(el)
+  } catch {
+    return undefined
+  }
+}
+
+const FALLBACK_COMPUTED_STYLE = {
+  display: "",
+  visibility: "",
+  opacity: "1",
+  position: "",
+  width: "",
+  height: "",
+  overflow: "",
+  overflowX: "",
+  overflowY: "",
+  clip: "",
+  fontFamily: "",
+  fontSize: "",
+  fontWeight: "",
+  color: "",
+  backgroundColor: "",
+  backgroundImage: "",
+  boxShadow: "",
+  borderTopWidth: "",
+  borderRightWidth: "",
+  borderBottomWidth: "",
+  borderLeftWidth: "",
+  borderTopStyle: "",
+  borderRightStyle: "",
+  borderBottomStyle: "",
+  borderLeftStyle: "",
+  whiteSpace: "",
+  flexDirection: "",
+  float: "",
+  transform: "",
+  top: "",
+  right: "",
+  bottom: "",
+  left: "",
+  marginLeft: "",
+  marginRight: "",
+  paddingLeft: "",
+  paddingRight: "",
+  paddingTop: "",
+  paddingBottom: "",
+  maxHeight: "",
+  lineHeight: "",
+  textOverflow: "",
+  getPropertyValue: () => "",
+} as unknown as CSSStyleDeclaration
+
 export function createStyleCache(): StyleCache {
   const map = new WeakMap<Element, CSSStyleDeclaration>()
   return {
     get(el: Element): CSSStyleDeclaration {
       let cached = map.get(el)
       if (!cached) {
-        cached = globalThis.getComputedStyle(el)
+        cached = safeGetComputedStyle(el) ?? FALLBACK_COMPUTED_STYLE
         map.set(el, cached)
       }
       return cached
@@ -228,12 +283,8 @@ export function getParentOrShadowHost(el: Element): Element | null {
 export function isBlockBoundaryElement(el: Element, styleCache?: StyleCache): boolean {
   const tag = el.tagName.toUpperCase()
   if (tag === "LI" || tag === "DT" || tag === "DD") return true
-  const style = styleCache
-    ? styleCache.get(el)
-    : typeof globalThis.getComputedStyle === "function"
-      ? globalThis.getComputedStyle(el)
-      : undefined
-  if (style) {
+  const style = styleCache ? styleCache.get(el) : safeGetComputedStyle(el)
+  if (style && style.display !== "") {
     return BLOCK_DISPLAY_VALUES.has(style.display)
   }
   return NON_INLINE_ATOM_TAGS.has(tag)
@@ -290,16 +341,33 @@ export function isEditableElement(el: Element): boolean {
   return false
 }
 
+export const FORBIDDEN_INLINE_ATOM_TAGS = new Set([
+  "SCRIPT",
+  "STYLE",
+  "NOSCRIPT",
+  "TEMPLATE",
+  "TEXTAREA",
+  "INPUT",
+  "SELECT",
+  "OPTION",
+  "IFRAME",
+  "OBJECT",
+  "EMBED",
+  "CANVAS",
+  "VIDEO",
+  "AUDIO",
+])
+
 export function isInlineAtomElement(
   el: Element,
   rules: SkipRules,
   styleCache?: StyleCache,
 ): boolean {
   const tag = el.tagName.toUpperCase()
-  if (NON_INLINE_ATOM_TAGS.has(tag)) return false
+  if (NON_INLINE_ATOM_TAGS.has(tag) || FORBIDDEN_INLINE_ATOM_TAGS.has(tag)) return false
   if (tag === "MJX-CONTAINER" && el.getAttribute("display") === "true") return false
   if (!matchesAnySelector(el, rules.inlineAtomSelectors)) return false
-  const style = styleCache ? styleCache.get(el) : globalThis.getComputedStyle?.(el)
+  const style = styleCache ? styleCache.get(el) : safeGetComputedStyle(el)
   if (style && BLOCK_DISPLAY_VALUES.has(style.display)) return false
   return true
 }

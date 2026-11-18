@@ -69,7 +69,8 @@ async function defaultFetchProxyJson(
     if (options.headers !== undefined) requestInit.headers = options.headers
     if (options.body !== undefined) requestInit.body = options.body
 
-    const response = await fetch(url, requestInit).catch((err: unknown) => {
+    const normalizeStreamError = (err: unknown): never => {
+      if (err instanceof ProxyFetchError) throw err
       if (timedOut) {
         throw new ProxyFetchError("timeout", `Request timed out after ${timeoutMs}ms`, undefined, true)
       }
@@ -78,14 +79,34 @@ async function defaultFetchProxyJson(
       }
       const detail = err instanceof Error ? err.message : String(err)
       throw new ProxyFetchError("network", `Network error: ${detail}`, undefined, true)
-    })
+    }
+
+    const response = await fetch(url, requestInit).catch(normalizeStreamError)
 
     if (!response.ok) {
-      const errorBody = await response.text().catch(() => "")
+      const errorBody = await response.text().catch((err: unknown) => {
+        if (timedOut || options.signal?.aborted) return normalizeStreamError(err)
+        return ""
+      })
       throw buildHttpProxyError(response.status, response.statusText, errorBody)
     }
 
-    return await response.json()
+    try {
+      return await response.json()
+    } catch (err) {
+      if (timedOut || options.signal?.aborted || err instanceof ProxyFetchError) {
+        return normalizeStreamError(err)
+      }
+      if (err instanceof SyntaxError) {
+        throw new ProxyFetchError(
+          "network",
+          `Invalid JSON response (${err.message})`,
+          response.status,
+          false,
+        )
+      }
+      return normalizeStreamError(err)
+    }
   } finally {
     clearTimeout(timer)
     if (options.signal) {

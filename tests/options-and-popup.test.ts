@@ -216,4 +216,87 @@ describe("OptionsApp and PopupApp boundary validation and error state recovery",
     await flushUi(3)
     expect(toggleBtn.textContent).toBe("翻译当前页面")
   })
+
+  it("preserves user edits made in OptionsApp before slow initial loadAll() resolves", async () => {
+    let releaseInitialGet!: (val: AppSettings) => void
+    let initialLoadPending = true
+    const saved: AppSettings[] = []
+
+    const storedSettings: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      openai: {
+        ...DEFAULT_SETTINGS.openai,
+        baseUrl: "https://stored.example.com/v1",
+        apiKey: "sk-stored",
+        model: "gpt-4o-mini",
+      },
+      skipRules: {
+        ...DEFAULT_SETTINGS.skipRules,
+        disabledHosts: ["stored.org"],
+        excludeSelectors: [".stored-banner"],
+      },
+    }
+
+    vi.stubGlobal("browser", {
+      storage: {
+        onChanged: {
+          addListener: () => undefined,
+          removeListener: () => undefined,
+        },
+      },
+      runtime: {
+        sendMessage: async (msg: { type: string; settings?: AppSettings }) => {
+          if (msg.type === "GET_SETTINGS") {
+            if (initialLoadPending) {
+              initialLoadPending = false
+              return new Promise<AppSettings>((resolve) => {
+                releaseInitialGet = resolve
+              })
+            }
+            return saved[saved.length - 1] ?? storedSettings
+          }
+          if (msg.type === "UI_GET_CACHE_STATS") {
+            return { entryCount: 12, approxBytes: 4096 }
+          }
+          if (msg.type === "SAVE_SETTINGS") {
+            if (msg.settings) saved.push(msg.settings)
+            return { ok: true }
+          }
+          return { ok: true }
+        },
+      },
+    })
+
+    render(h(OptionsApp, null), host)
+    await flushUi(1)
+
+    // User edits disabledHosts textarea and password API key BEFORE initial loadAll() resolves
+    const [hostsArea, exclArea] = Array.from(host.querySelectorAll("textarea"))
+    const passInput = host.querySelector<HTMLInputElement>('input[type="password"]')!
+    hostsArea!.value = "early-typed.dev\n"
+    hostsArea!.dispatchEvent(new Event("input", { bubbles: true }))
+    passInput.value = "sk-early-autofill"
+    passInput.dispatchEvent(new Event("input", { bubbles: true }))
+    await flushUi(1)
+
+    // Now async loadAll() finishes -> dirty fields stay intact while untouched fields hydrate from storage
+    releaseInitialGet(storedSettings)
+    await flushUi(3)
+
+    expect(hostsArea!.value).toBe("early-typed.dev\n")
+    expect(exclArea!.value).toBe(".stored-banner")
+    expect(passInput.value).toBe("sk-early-autofill")
+
+    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("保存配置"),
+    )!
+    saveBtn.click()
+    await flushUi(3)
+
+    expect(saved).toHaveLength(1)
+    expect(saved[0]?.openai.apiKey).toBe("sk-early-autofill")
+    expect(saved[0]?.openai.baseUrl).toBe("https://stored.example.com/v1")
+    expect(saved[0]?.skipRules.disabledHosts).toEqual(["early-typed.dev"])
+    expect(saved[0]?.skipRules.excludeSelectors).toEqual([".stored-banner"])
+  })
 })

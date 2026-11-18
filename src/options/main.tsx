@@ -16,7 +16,39 @@ export function mergeSettingsUpdates(
   base: AppSettings,
   local: AppSettings,
   dirtyKeys: ReadonlySet<keyof AppSettings>,
+  dirtyOpenaiKeys?: ReadonlySet<keyof AppSettings["openai"]>,
+  dirtySkipKeys?: ReadonlySet<"disabledHosts" | "excludeSelectors">,
 ): AppSettings {
+  const mergedOpenai: AppSettings["openai"] = !dirtyKeys.has("openai")
+    ? base.openai
+    : dirtyOpenaiKeys && dirtyOpenaiKeys.size > 0
+      ? {
+          baseUrl: dirtyOpenaiKeys.has("baseUrl") ? local.openai.baseUrl : base.openai.baseUrl,
+          apiKey: dirtyOpenaiKeys.has("apiKey") ? local.openai.apiKey : base.openai.apiKey,
+          model: dirtyOpenaiKeys.has("model") ? local.openai.model : base.openai.model,
+          temperature: dirtyOpenaiKeys.has("temperature")
+            ? local.openai.temperature
+            : base.openai.temperature,
+          disableThinking: dirtyOpenaiKeys.has("disableThinking")
+            ? local.openai.disableThinking
+            : base.openai.disableThinking,
+        }
+      : local.openai
+
+  const mergedSkipRules: AppSettings["skipRules"] = !dirtyKeys.has("skipRules")
+    ? base.skipRules
+    : dirtySkipKeys && dirtySkipKeys.size > 0
+      ? {
+          ...base.skipRules,
+          disabledHosts: dirtySkipKeys.has("disabledHosts")
+            ? local.skipRules.disabledHosts
+            : base.skipRules.disabledHosts,
+          excludeSelectors: dirtySkipKeys.has("excludeSelectors")
+            ? local.skipRules.excludeSelectors
+            : base.skipRules.excludeSelectors,
+        }
+      : local.skipRules
+
   return {
     version: dirtyKeys.has("version") ? local.version : base.version,
     activeEngine: dirtyKeys.has("activeEngine") ? local.activeEngine : base.activeEngine,
@@ -30,8 +62,8 @@ export function mergeSettingsUpdates(
       ? local.mainContentOnly
       : base.mainContentOnly,
     enableCache: dirtyKeys.has("enableCache") ? local.enableCache : base.enableCache,
-    openai: dirtyKeys.has("openai") ? local.openai : base.openai,
-    skipRules: dirtyKeys.has("skipRules") ? local.skipRules : base.skipRules,
+    openai: mergedOpenai,
+    skipRules: mergedSkipRules,
   }
 }
 
@@ -69,16 +101,36 @@ export function OptionsApp() {
   const [testResult, setTestResult] = useState<string | null>(null)
   const [testing, setTesting] = useState(false)
   const dirtyKeysRef = useRef<Set<keyof AppSettings>>(new Set())
+  const dirtyOpenaiKeysRef = useRef<Set<keyof AppSettings["openai"]>>(new Set())
+  const dirtySkipKeysRef = useRef<Set<"disabledHosts" | "excludeSelectors">>(new Set())
   const disabledHostsTextRef = useRef(disabledHostsText)
   const excludeSelectorsTextRef = useRef(excludeSelectorsText)
 
-  function syncSkipTextDrafts(next: AppSettings): void {
-    const hostsRaw = next.skipRules.disabledHosts.join("\n")
-    const exclRaw = next.skipRules.excludeSelectors.join("\n")
-    disabledHostsTextRef.current = hostsRaw
-    excludeSelectorsTextRef.current = exclRaw
-    setDisabledHostsText(hostsRaw)
-    setExcludeSelectorsText(exclRaw)
+  function syncSkipTextDrafts(next: AppSettings, respectDirty = false): void {
+    const syncHosts =
+      !respectDirty ||
+      (!dirtySkipKeysRef.current.has("disabledHosts") && !dirtyKeysRef.current.has("skipRules")) ||
+      (dirtyKeysRef.current.has("skipRules") &&
+        dirtySkipKeysRef.current.size > 0 &&
+        !dirtySkipKeysRef.current.has("disabledHosts"))
+    const syncExcl =
+      !respectDirty ||
+      (!dirtySkipKeysRef.current.has("excludeSelectors") &&
+        !dirtyKeysRef.current.has("skipRules")) ||
+      (dirtyKeysRef.current.has("skipRules") &&
+        dirtySkipKeysRef.current.size > 0 &&
+        !dirtySkipKeysRef.current.has("excludeSelectors"))
+
+    if (syncHosts) {
+      const hostsRaw = next.skipRules.disabledHosts.join("\n")
+      disabledHostsTextRef.current = hostsRaw
+      setDisabledHostsText(hostsRaw)
+    }
+    if (syncExcl) {
+      const exclRaw = next.skipRules.excludeSelectors.join("\n")
+      excludeSelectorsTextRef.current = exclRaw
+      setExcludeSelectorsText(exclRaw)
+    }
   }
 
   function updateField<K extends keyof AppSettings>(key: K, value: AppSettings[K]): void {
@@ -87,23 +139,40 @@ export function OptionsApp() {
     setSettings((prev) => ({ ...prev, [key]: value }))
   }
 
-  function modifyField<K extends keyof AppSettings>(
-    key: K,
-    updater: (prev: AppSettings) => AppSettings[K],
+  function modifyOpenaiField<K extends keyof AppSettings["openai"]>(
+    subKey: K,
+    value: AppSettings["openai"][K],
   ): void {
-    dirtyKeysRef.current.add(key)
+    dirtyKeysRef.current.add("openai")
+    dirtyOpenaiKeysRef.current.add(subKey)
     setSaveError(null)
-    setSettings((prev) => ({ ...prev, [key]: updater(prev) }))
+    setSettings((prev) => ({ ...prev, openai: { ...prev.openai, [subKey]: value } }))
+  }
+
+  function modifySkipField(
+    subKey: "disabledHosts" | "excludeSelectors",
+    value: string[],
+  ): void {
+    dirtyKeysRef.current.add("skipRules")
+    dirtySkipKeysRef.current.add(subKey)
+    setSaveError(null)
+    setSettings((prev) => ({ ...prev, skipRules: { ...prev.skipRules, [subKey]: value } }))
   }
 
   useEffect(() => {
     void loadAll()
     return addStorageChangeListener(STORAGE_SETTINGS_KEY, (nextRaw) => {
       const incoming = parseStoredSettings(nextRaw)
-      if (!dirtyKeysRef.current.has("skipRules")) {
-        syncSkipTextDrafts(incoming)
-      }
-      setSettings((prev) => mergeSettingsUpdates(incoming, prev, dirtyKeysRef.current))
+      syncSkipTextDrafts(incoming, true)
+      setSettings((prev) =>
+        mergeSettingsUpdates(
+          incoming,
+          prev,
+          dirtyKeysRef.current,
+          dirtyOpenaiKeysRef.current,
+          dirtySkipKeysRef.current,
+        ),
+      )
     })
   }, [])
 
@@ -112,22 +181,37 @@ export function OptionsApp() {
       sendRuntimeMessage<unknown>({ type: "GET_SETTINGS" }),
       sendRuntimeMessage<unknown>({ type: "UI_GET_CACHE_STATS" }),
     ])
-    dirtyKeysRef.current.clear()
     const parsedSettings = parseStoredSettings(rawSettings)
-    setSettings(parsedSettings)
-    syncSkipTextDrafts(parsedSettings)
+    syncSkipTextDrafts(parsedSettings, true)
+    setSettings((prev) =>
+      mergeSettingsUpdates(
+        parsedSettings,
+        prev,
+        dirtyKeysRef.current,
+        dirtyOpenaiKeysRef.current,
+        dirtySkipKeysRef.current,
+      ),
+    )
     const parsedStats = CacheStatsResponseSchema.safeParse(rawStats)
     if (parsedStats.success) setCacheStats(parsedStats.data)
   }
 
   function buildNormalizedDraft(base: AppSettings): AppSettings {
     if (!dirtyKeysRef.current.has("skipRules")) return base
+    const useHosts =
+      dirtySkipKeysRef.current.size === 0 || dirtySkipKeysRef.current.has("disabledHosts")
+    const useExcl =
+      dirtySkipKeysRef.current.size === 0 || dirtySkipKeysRef.current.has("excludeSelectors")
     return {
       ...base,
       skipRules: {
         ...base.skipRules,
-        disabledHosts: parseLineList(disabledHostsTextRef.current),
-        excludeSelectors: parseLineList(excludeSelectorsTextRef.current),
+        disabledHosts: useHosts
+          ? parseLineList(disabledHostsTextRef.current)
+          : base.skipRules.disabledHosts,
+        excludeSelectors: useExcl
+          ? parseLineList(excludeSelectorsTextRef.current)
+          : base.skipRules.excludeSelectors,
       },
     }
   }
@@ -141,7 +225,13 @@ export function OptionsApp() {
     }
     const latestRaw = await sendRuntimeMessage<unknown>({ type: "GET_SETTINGS" })
     const latest = parseStoredSettings(latestRaw)
-    const merged = mergeSettingsUpdates(latest, precheck.data, dirtyKeysRef.current)
+    const merged = mergeSettingsUpdates(
+      latest,
+      precheck.data,
+      dirtyKeysRef.current,
+      dirtyOpenaiKeysRef.current,
+      dirtySkipKeysRef.current,
+    )
     const validated = validateSettingsDraft(merged)
     if (!validated.ok) {
       setSaveError(validated.error)
@@ -160,8 +250,10 @@ export function OptionsApp() {
       return
     }
     dirtyKeysRef.current.clear()
+    dirtyOpenaiKeysRef.current.clear()
+    dirtySkipKeysRef.current.clear()
     setSettings(validated.data)
-    syncSkipTextDrafts(validated.data)
+    syncSkipTextDrafts(validated.data, false)
     setSaveNotice("设置已保存")
     setTimeout(() => setSaveNotice(null), 2000)
   }
@@ -361,8 +453,7 @@ export function OptionsApp() {
             style={inputStyle}
             value={settings.openai.baseUrl}
             onInput={(e) => {
-              const baseUrl = e.currentTarget.value
-              modifyField("openai", (prev) => ({ ...prev.openai, baseUrl }))
+              modifyOpenaiField("baseUrl", e.currentTarget.value)
             }}
           />
         </label>
@@ -374,8 +465,7 @@ export function OptionsApp() {
               style={inputStyle}
               value={settings.openai.model}
               onInput={(e) => {
-                const model = e.currentTarget.value
-                modifyField("openai", (prev) => ({ ...prev.openai, model }))
+                modifyOpenaiField("model", e.currentTarget.value)
               }}
             />
           </label>
@@ -386,8 +476,7 @@ export function OptionsApp() {
               style={inputStyle}
               value={settings.openai.apiKey}
               onInput={(e) => {
-                const apiKey = e.currentTarget.value
-                modifyField("openai", (prev) => ({ ...prev.openai, apiKey }))
+                modifyOpenaiField("apiKey", e.currentTarget.value)
               }}
             />
           </label>
@@ -398,8 +487,7 @@ export function OptionsApp() {
             type="checkbox"
             checked={settings.openai.disableThinking}
             onChange={(e) => {
-              const disableThinking = e.currentTarget.checked
-              modifyField("openai", (prev) => ({ ...prev.openai, disableThinking }))
+              modifyOpenaiField("disableThinking", e.currentTarget.checked)
             }}
           />
           <span>禁用模型思考模式 (think: false，避免长耗时超时)</span>
@@ -424,10 +512,7 @@ export function OptionsApp() {
               const raw = e.currentTarget.value
               disabledHostsTextRef.current = raw
               setDisabledHostsText(raw)
-              modifyField("skipRules", (prev) => ({
-                ...prev.skipRules,
-                disabledHosts: parseLineList(raw),
-              }))
+              modifySkipField("disabledHosts", parseLineList(raw))
             }}
             onBlur={() => {
               const normalized = parseLineList(disabledHostsTextRef.current).join("\n")
@@ -446,10 +531,7 @@ export function OptionsApp() {
               const raw = e.currentTarget.value
               excludeSelectorsTextRef.current = raw
               setExcludeSelectorsText(raw)
-              modifyField("skipRules", (prev) => ({
-                ...prev.skipRules,
-                excludeSelectors: parseLineList(raw),
-              }))
+              modifySkipField("excludeSelectors", parseLineList(raw))
             }}
             onBlur={() => {
               const normalized = parseLineList(excludeSelectorsTextRef.current).join("\n")

@@ -7,7 +7,7 @@ import {
 } from "@/background/engines/google"
 import { buildEndpointUrl, translateWithOpenAI } from "@/background/engines/openai"
 import { cycleDisplayModeOnTab, handleMessage, sendTabCommand } from "@/background/index"
-import { ProxyFetchError } from "@/background/proxy-fetch"
+import { ProxyFetchError, proxyFetchJson } from "@/background/proxy-fetch"
 import {
   CancelScopeManager,
   DispatchGate,
@@ -1048,5 +1048,69 @@ describe("cache, dedup queue, and engine adapters", () => {
     await expect(g2).rejects.toMatchObject({ kind: "aborted" })
     expect(fn2Executed).toBe(false)
     await expect(g3).resolves.toBe("g3")
+  })
+
+  it("maps mid-body response.json() aborts, timeouts, and non-JSON 200 payloads into ProxyFetchError", async () => {
+    // 1) Signal abort while awaiting response.json()
+    const abortCtrl = new AbortController()
+    const abortSpy = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async (_input, init) => {
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        json: () =>
+          new Promise((_res, rej) => {
+            init?.signal?.addEventListener("abort", () => {
+              rej(new DOMException("The operation was aborted.", "AbortError"))
+            })
+            setTimeout(() => abortCtrl.abort(), 10)
+          }),
+      } as Response
+    })
+    await expect(
+      proxyFetchJson("https://api.example.com/v1/chat/completions", { signal: abortCtrl.signal }),
+    ).rejects.toMatchObject({
+      name: "ProxyFetchError",
+      kind: "aborted",
+      retryable: false,
+    })
+    abortSpy.mockRestore()
+
+    // 2) Timeout expiring while streaming response.json()
+    const timeoutSpy = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async (_input, init) => {
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        json: () =>
+          new Promise((_res, rej) => {
+            init?.signal?.addEventListener("abort", () => {
+              rej(new DOMException("Timed out reading body", "AbortError"))
+            })
+          }),
+      } as Response
+    })
+    await expect(
+      proxyFetchJson("https://api.example.com/v1/chat/completions", { timeoutMs: 25 }),
+    ).rejects.toMatchObject({
+      name: "ProxyFetchError",
+      kind: "timeout",
+      retryable: true,
+    })
+    timeoutSpy.mockRestore()
+
+    // 3) Malformed HTML on HTTP 200 throws non-retryable ProxyFetchError
+    const badJsonSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response("<html><body>Gateway Challenge</body></html>", { status: 200 }),
+    )
+    await expect(
+      proxyFetchJson("https://api.example.com/v1/chat/completions", {}),
+    ).rejects.toMatchObject({
+      name: "ProxyFetchError",
+      kind: "network",
+      statusCode: 200,
+      retryable: false,
+    })
+    badJsonSpy.mockRestore()
   })
 })

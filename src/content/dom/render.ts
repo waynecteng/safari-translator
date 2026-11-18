@@ -293,6 +293,9 @@ export class RenderManager {
     translatedFallbackText: string
     styleCache: StyleCache
   }): { rendered: boolean; usedFallbackBilingual: boolean } {
+    if (!options.unit.container.isConnected) {
+      return { rendered: false, usedFallbackBilingual: false }
+    }
     const res = options.apply()
     if (res.ok) {
       this.appliedSwaps.push({ container: options.unit.container, applied: res.applied })
@@ -300,6 +303,9 @@ export class RenderManager {
       this.markedContainers.add(options.unit.container)
       this.activeContainers.add(options.unit.container)
       return { rendered: true, usedFallbackBilingual: false }
+    }
+    if (res.reason === "stale-slot") {
+      return { rendered: false, usedFallbackBilingual: false }
     }
 
     // Normalize swap HTML back into plain text / placeholders before bilingual fallback

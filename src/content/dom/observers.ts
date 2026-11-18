@@ -205,6 +205,9 @@ export class DynamicDomObserver {
     private readonly onStableContainers: (containers: Element[]) => void,
     private readonly shouldIgnoreElement?: ((el: Element) => boolean) | undefined,
     private readonly resolveContainer?: ((el: Element) => Element | null) | undefined,
+    private readonly shouldBubbleIgnoredAddition?:
+      | ((addedEl: Element, parentEl: Element) => boolean)
+      | undefined,
   ) {}
 
   private normalizeTargetContainer(el: Element): Element {
@@ -214,7 +217,7 @@ export class DynamicDomObserver {
     let cur: Element | null = el
     while (cur && cur.tagName !== "BODY" && cur.tagName !== "HTML") {
       if (cur.hasAttribute(TRANSLATED_ATTR)) return cur
-      if (isBlockBoundaryElement(cur)) break
+      if (isBlockBoundaryElement(cur)) return cur
       cur = getParentOrShadowHost(cur)
     }
     return el
@@ -300,7 +303,13 @@ export class DynamicDomObserver {
         for (const added of Array.from(rec.addedNodes)) {
           if (added.nodeType === 1) {
             const addedEl = added as Element
-            if (this.isInternalNode(addedEl) || this.shouldIgnoreElement?.(addedEl)) {
+            if (this.isInternalNode(addedEl)) {
+              continue
+            }
+            if (this.shouldIgnoreElement?.(addedEl)) {
+              if (this.shouldBubbleIgnoredAddition?.(addedEl, targetEl)) {
+                this.pendingTargets.add(this.normalizeTargetContainer(targetEl))
+              }
               continue
             }
             this.pendingTargets.add(this.normalizeTargetContainer(addedEl))

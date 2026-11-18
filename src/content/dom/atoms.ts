@@ -1,5 +1,5 @@
 import type { SkipRules } from "@/shared/schema"
-import { isInlineAtomElement, type StyleCache } from "./filter"
+import { FORBIDDEN_INLINE_ATOM_TAGS, isInlineAtomElement, type StyleCache } from "./filter"
 import type { UnitNode } from "./traversal"
 
 // Object Replacement Character used only during single-pass extraction
@@ -104,11 +104,16 @@ const URL_BEARING_ATTRS = new Set(["href", "xlink:href", "src", "action", "forma
 const ASCII_CONTROL_OR_SPACE_RE = /[\u0000-\u0020]+/g
 const UNSAFE_URL_SCHEME_RE = /^(?:javascript:|vbscript:|data:text\/html)/i
 
+const UNSAFE_ATOM_DESCENDANT_SELECTOR =
+  "script, style, noscript, template, textarea, input, select, option, iframe, object, embed, canvas, video, audio, annotation, .katex-mathml"
+
 export function sanitizeAtomClone(source: Element): Element {
+  if (FORBIDDEN_INLINE_ATOM_TAGS.has(source.tagName.toUpperCase())) {
+    const doc = source.ownerDocument ?? document
+    return doc.createElement("span")
+  }
   const clone = source.cloneNode(true) as Element
-  for (const unsafe of Array.from(
-    clone.querySelectorAll("script, style, iframe, object, embed, annotation, .katex-mathml"),
-  )) {
+  for (const unsafe of Array.from(clone.querySelectorAll(UNSAFE_ATOM_DESCENDANT_SELECTOR))) {
     unsafe.remove()
   }
   for (const el of [clone, ...Array.from(clone.querySelectorAll("*"))]) {

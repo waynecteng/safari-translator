@@ -81,5 +81,5 @@
 
 ## 4. 验收门禁
 1. `npm run typecheck` 零报错。
-2. `npm test` 全部 74 项单测通过（共 8 个测试文件，覆盖 `schema`、`atoms/swap`、`filter/traversal`、`clamp/observers`、`queue/engines`、`options-and-popup`、`userscript` 与纯 ASCII 构建校验）。
+2. `npm test` 全部 79 项单测通过（共 8 个测试文件，覆盖 `schema`、`atoms/swap`、`filter/traversal`、`clamp/observers`、`queue/engines`、`options-and-popup`、`userscript` 与纯 ASCII 构建校验）。
 3. `npm run build` 成功生成 `dist/` 与 `dist/userscript/safari-translator.user.js`，全部 `.js` 与 `.css`（`content.css`）字节严格处于 `0x00`-`0x7F`。

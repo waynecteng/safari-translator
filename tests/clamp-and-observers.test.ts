@@ -1636,4 +1636,162 @@ describe("render manager bilingual mount and clean revert", () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it("preserves streamed text across in-flight translation-only swaps, coalesces empty-block inline streams + code atoms, protects host inline style edits, and keeps idle observer count at zero", async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+
+    // 1) ClampManager secondary unlock preserves host-page inline style mutations made after initial unlock
+    document.body.innerHTML = `<div id="anim-card" style="opacity: 0.2; overflow: hidden; max-height: 36px"><p id="ap1">Row one</p><p id="ap2">Row two</p></div>`
+    const animCard = document.getElementById("anim-card")!
+    const ap1 = document.getElementById("ap1")!
+    const ap2 = document.getElementById("ap2")!
+    const cm = new ClampManager()
+    const plan1 = cm.inspect(ap1)
+    const plan2 = cm.inspect(ap2)
+    cm.applyPlan(plan1, ap1)
+    animCard.style.opacity = "1"
+    cm.applyPlan(plan2, ap2)
+    cm.restoreAll()
+    expect(animCard.style.opacity).toBe("1")
+    expect(animCard.style.overflow).toBe("hidden")
+    expect(animCard.style.maxHeight).toBe("36px")
+
+    // 2) Zero idle documentElement MutationObservers at startup and after revert; single observer while active
+    const OrigMO = globalThis.MutationObserver
+    const activeDocObservers = new Set<MutationObserver>()
+    class CountingMO extends OrigMO {
+      override observe(target: Node, options?: MutationObserverInit): void {
+        if (target === document.documentElement) activeDocObservers.add(this)
+        super.observe(target, options)
+      }
+      override disconnect(): void {
+        activeDocObservers.delete(this)
+        super.disconnect()
+      }
+    }
+    vi.stubGlobal("MutationObserver", CountingMO)
+
+    try {
+      // 3) translation-only mode: in-flight response never clobbers streamed text or loses tail on revert
+      document.body.innerHTML = `<main><p id="swap-stream">Hello</p></main>`
+      const swapStreamP = document.getElementById("swap-stream")!
+      const swapSession = new PageTranslatorSession({
+        sendMessage: async <T = unknown>(msg: RuntimeMessage): Promise<T> => {
+          if (msg.type === "GET_SETTINGS") {
+            return {
+              ...DEFAULT_SETTINGS,
+              displayMode: "translation-only",
+              autoTranslateDynamic: true,
+              mainContentOnly: false,
+            } as T
+          }
+          if (msg.type === "TRANSLATE_BATCH") {
+            await new Promise((r) => setTimeout(r, 150))
+            return {
+              ok: true,
+              translations: msg.items.map((it) => `ZH(${it.text})`),
+              fromCacheCount: 0,
+            } as T
+          }
+          return { ok: true } as T
+        },
+      })
+      const unbindNav = (await import("@/content/session")).bindSessionNavigationLifecycle(
+        swapSession,
+      )
+      expect(activeDocObservers.size).toBe(0)
+
+      await swapSession.toggle()
+      expect(activeDocObservers.size).toBe(1)
+
+      await vi.advanceTimersByTimeAsync(50)
+      swapStreamP.firstChild!.nodeValue = "Hello world, full streamed sentence."
+
+      // At +150ms stale "ZH(Hello)" arrives -> must be dropped without clobbering live text
+      await vi.advanceTimersByTimeAsync(120)
+      expect(swapStreamP.textContent).toBe("Hello world, full streamed sentence.")
+
+      // After StableWindow settles, full streamed sentence translates cleanly
+      await vi.advanceTimersByTimeAsync(1350)
+      expect(swapStreamP.textContent).toBe("ZH(Hello world, full streamed sentence.)")
+
+      // Reverting restores the full streamed English sentence with zero lost words, and disconnects route observer
+      await swapSession.revert()
+      expect(swapStreamP.textContent).toBe("Hello world, full streamed sentence.")
+      expect(activeDocObservers.size).toBe(0)
+      unbindNav()
+
+      // 4) Dynamic empty <p> inline element streaming + appending <code> atom to already-translated <p>
+      const bilingualBatches: string[][] = []
+      document.body.innerHTML = `<main><div id="chat-box"></div><p id="cmd-p">Please run the command </p></main>`
+      const biSession = new PageTranslatorSession({
+        sendMessage: async <T = unknown>(msg: RuntimeMessage): Promise<T> => {
+          if (msg.type === "GET_SETTINGS") {
+            return {
+              ...DEFAULT_SETTINGS,
+              displayMode: "bilingual",
+              autoTranslateDynamic: true,
+              mainContentOnly: false,
+            } as T
+          }
+          if (msg.type === "TRANSLATE_BATCH") {
+            const texts = msg.items.map((it) => it.text)
+            bilingualBatches.push(texts)
+            return {
+              ok: true,
+              translations: texts.map((t) => `ZH[${t}]`),
+              fromCacheCount: 0,
+            } as T
+          }
+          return { ok: true } as T
+        },
+      })
+
+      await biSession.toggle()
+      await vi.advanceTimersByTimeAsync(40)
+
+      const dynP = document.createElement("p")
+      document.getElementById("chat-box")!.appendChild(dynP)
+      await vi.advanceTimersByTimeAsync(60)
+      for (const [tag, txt] of [
+        ["span", "First part "],
+        ["strong", "important"],
+        ["span", " conclusion."],
+      ] as const) {
+        const el = document.createElement(tag)
+        el.textContent = txt
+        dynP.appendChild(el)
+        await vi.advanceTimersByTimeAsync(70)
+      }
+
+      const cmdP = document.getElementById("cmd-p")!
+      const codeAtom = document.createElement("code")
+      codeAtom.textContent = "npm test"
+      cmdP.appendChild(codeAtom)
+
+      await vi.advanceTimersByTimeAsync(1300)
+
+      // dynP has ONE unified wrapper on <p> (no per-span wrappers inside <span>/<strong>)
+      expect(dynP.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)).toHaveLength(1)
+      expect(dynP.querySelector("span")?.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)).toBeNull()
+      expect(dynP.querySelector(`.${BILINGUAL_WRAPPER_CLASS}`)?.textContent).toBe(
+        "ZH[First part important conclusion.]",
+      )
+
+      // cmdP re-translated with inline <code> atom restored inside wrapper and mounted at the end of <p>
+      expect(cmdP.querySelectorAll(`.${BILINGUAL_WRAPPER_CLASS}`)).toHaveLength(1)
+      expect(cmdP.lastElementChild?.classList.contains(BILINGUAL_WRAPPER_CLASS)).toBe(true)
+      expect(cmdP.querySelector(`.${BILINGUAL_WRAPPER_CLASS} code`)?.textContent).toBe("npm test")
+      expect(bilingualBatches.flat()).toContain("Please run the command {{0}}")
+
+      await biSession.revert()
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
+  })
 })

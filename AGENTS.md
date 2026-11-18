@@ -8,7 +8,7 @@ Run `typecheck`, `test`, and `build` before claiming any change is complete (use
 
 ```bash
 npm run typecheck       # tsc --noEmit (strict TypeScript)
-npm test                # Vitest suite (75 unit tests across 8 files)
+npm test                # Vitest suite (79 unit tests across 8 files)
 npm run build           # Builds dist/ (MV2 extension) + dist/userscript/safari-translator.user.js
 npm run safari:convert  # Regenerates safari-host/ via safari-web-extension-converter without bundling dist/userscript/
 npm run generate:icons  # Regenerates 16/48/128 PNG icons in public/icons/

@@ -24,6 +24,7 @@ import {
   getPageSkipReason,
   getParentOrShadowHost,
   isBlockBoundaryElement,
+  isInlineAtomElement,
   isShadowIncludingInclusiveDescendant,
   isWithinExcludedSubtree,
   selectContentRoots,
@@ -93,10 +94,8 @@ function runCleanupSafely(fn: () => void): void {
  * for both WebExtension content scripts and Userscript bundles.
  */
 export function bindSessionNavigationLifecycle(session: PageTranslatorSession): () => void {
-  let lastSeenHref = globalThis.location?.href ?? ""
   const notifyHref = (): void => {
     const href = globalThis.location?.href ?? ""
-    lastSeenHref = href
     session.handleRouteChange(href)
   }
   const onPageHide = (): void => {
@@ -110,26 +109,6 @@ export function bindSessionNavigationLifecycle(session: PageTranslatorSession): 
 
   const nav = (globalThis as { navigation?: NavigationEventTargetLike }).navigation
   nav?.addEventListener?.("navigate", notifyHref)
-
-  // Persistent documentElement observer detects main-world history.pushState / replaceState
-  // route changes in Safari's isolated content script / @inject-into content Userscript world
-  // across body.replaceWith (Astro/HTMX), <head><title> updates, and characterData edits.
-  let docRouteObserver: MutationObserver | null = null
-  const docTarget = document.documentElement ?? document.body
-  if (typeof MutationObserver !== "undefined" && docTarget) {
-    docRouteObserver = new MutationObserver(() => {
-      const href = globalThis.location?.href ?? ""
-      if (href !== lastSeenHref) {
-        lastSeenHref = href
-        session.handleRouteChange(href)
-      }
-    })
-    docRouteObserver.observe(docTarget, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-    })
-  }
 
   let restoreHistory: (() => void) | null = null
   const hist = globalThis.history
@@ -164,8 +143,6 @@ export function bindSessionNavigationLifecycle(session: PageTranslatorSession): 
     runCleanupSafely(() => window.removeEventListener("hashchange", notifyHref))
     runCleanupSafely(() => document.removeEventListener("turbo:load", notifyHref))
     runCleanupSafely(() => nav?.removeEventListener?.("navigate", notifyHref))
-    runCleanupSafely(() => docRouteObserver?.disconnect())
-    docRouteObserver = null
     if (restoreHistory) {
       runCleanupSafely(restoreHistory)
     }
@@ -313,6 +290,8 @@ export class PageTranslatorSession {
     },
     (el) => isWithinExcludedSubtree(el, this.getCurrentEffectiveSkipRules()),
     (el) => this.findTrackedContainer(el),
+    (addedEl) =>
+      isInlineAtomElement(addedEl, this.getCurrentEffectiveSkipRules(), this.styleCache),
   )
 
   private activeSettings: AppSettings | null = null
@@ -363,6 +342,7 @@ export class PageTranslatorSession {
   onSettingsUpdated(): void {
     if (this.status === "idle" && this.skippedReason !== null) {
       this.skippedReason = null
+      this.disconnectRouteObserver()
       this.notifyBackgroundState()
       return
     }
@@ -477,19 +457,13 @@ export class PageTranslatorSession {
     this.routeObserverTarget = target
     this.lastObservedHref = globalThis.location?.href ?? ""
 
-    // Persistent documentElement watcher ensures main-world SPA pushState navigations in Safari's
-    // isolated world always reset state across body.replaceWith (Astro/HTMX), <title>/characterData
-    // updates, and early skip/empty-document pages.
+    // Active-session documentElement watcher ensures main-world SPA pushState navigations in
+    // Safari's isolated world reset state across body.replaceWith (Astro/HTMX), <title>/characterData
+    // updates, and early skip/empty-document pages, while disconnecting cleanly when idle.
     this.routeAndRootObserver = new MutationObserver(() => {
       const currentHref = globalThis.location?.href ?? ""
       if (currentHref !== this.lastObservedHref) {
         this.lastObservedHref = currentHref
-        const currentRoute = normalizeRouteIdentity(currentHref)
-        if (currentRoute && this.lastRouteKey && currentRoute !== this.lastRouteKey) {
-          this.handleRouteChange(currentHref)
-          return
-        }
-      } else if (this.status !== "idle" || this.skippedReason !== null) {
         const currentRoute = normalizeRouteIdentity(currentHref)
         if (currentRoute && this.lastRouteKey && currentRoute !== this.lastRouteKey) {
           this.handleRouteChange(currentHref)
@@ -519,6 +493,7 @@ export class PageTranslatorSession {
     this.initialPassCompleted = false
     this.activeSubtreePasses = 0
     this.observedRoots = []
+    this.disconnectRouteObserver()
     this.dynamicObserver.disconnect()
     this.hiddenObserver.disconnect()
     this.stabilityTracker.reset()
@@ -618,6 +593,7 @@ export class PageTranslatorSession {
   }
 
   handleRouteChange(nextHref: string): void {
+    this.lastObservedHref = nextHref
     const nextRoute = normalizeRouteIdentity(nextHref)
     if (!nextRoute || nextRoute === this.lastRouteKey) return
     this.lastRouteKey = nextRoute
@@ -628,6 +604,7 @@ export class PageTranslatorSession {
     }
     if (this.skippedReason !== null) {
       this.skippedReason = null
+      this.disconnectRouteObserver()
       this.notifyBackgroundState()
     }
   }
@@ -637,18 +614,19 @@ export class PageTranslatorSession {
     settings: AppSettings,
     token: number,
   ): Promise<void> {
+    if (settings.autoTranslateDynamic) {
+      this.dynamicObserver.observe(roots)
+    }
     await this.translateSubtrees(roots, token)
 
     if (token !== this.runToken) return
     this.initialPassCompleted = true
     if (this.abortedByError) {
+      this.dynamicObserver.disconnect()
       this.pendingCount = 0
       this.status = "error"
       this.notifyBackgroundState()
       return
-    }
-    if (settings.autoTranslateDynamic) {
-      this.dynamicObserver.observe(roots)
     }
     if (this.activeSubtreePasses === 0 && this.pendingCount === 0) {
       this.status = this.lastError && this.translatedCount === 0 ? "error" : "translated"
@@ -660,7 +638,7 @@ export class PageTranslatorSession {
     let cur: Element | null = el
     while (cur && cur !== document.body && cur !== document.documentElement) {
       if (this.containerSignatures.has(cur)) return cur
-      if (isBlockBoundaryElement(cur, this.styleCache)) return null
+      if (isBlockBoundaryElement(cur, this.styleCache)) return cur
       cur = getParentOrShadowHost(cur)
     }
     return null

@@ -6,6 +6,7 @@ export interface ClampStyleEntry {
   owners: Set<Element>
   initialStyleAttr: string | null
   lastWrittenStyleAttr: string | null
+  externallyMutated: boolean
 }
 
 export type ClampInspectResult =
@@ -378,8 +379,14 @@ export class ClampManager {
         owners: new Set<Element>(),
         initialStyleAttr: el.getAttribute("style"),
         lastWrittenStyleAttr: null,
+        externallyMutated: false,
       }
       this.entries.set(el, entry)
+    } else if (
+      entry.externallyMutated ||
+      el.getAttribute("style") !== entry.lastWrittenStyleAttr
+    ) {
+      entry.externallyMutated = true
     }
     entry.owners.add(owner ?? el)
 
@@ -398,14 +405,17 @@ export class ClampManager {
       el.style.setProperty(name, value, "important")
     }
 
-    entry.lastWrittenStyleAttr = el.getAttribute("style")
+    entry.lastWrittenStyleAttr = entry.externallyMutated ? null : el.getAttribute("style")
     el.setAttribute(LOCK_ATTR, "1")
     return entry
   }
 
   private restoreEntry(entry: ClampStyleEntry): void {
     const el = entry.element
-    const styleUnchangedSinceUnlock = el.getAttribute("style") === entry.lastWrittenStyleAttr
+    const styleUnchangedSinceUnlock =
+      !entry.externallyMutated &&
+      entry.lastWrittenStyleAttr !== null &&
+      el.getAttribute("style") === entry.lastWrittenStyleAttr
 
     for (const prop of entry.props) {
       if (prop.value === "") {
