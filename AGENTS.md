@@ -8,7 +8,7 @@ Run `typecheck`, `test`, and `build` before claiming any change is complete (use
 
 ```bash
 npm run typecheck       # tsc --noEmit (strict TypeScript)
-npm test                # Vitest suite (79 unit tests across 8 files)
+npm test                # Vitest suite (80 unit tests across 8 files)
 npm run build           # Builds dist/ (MV2 extension) + dist/userscript/safari-translator.user.js
 npm run safari:convert  # Regenerates safari-host/ via safari-web-extension-converter without bundling dist/userscript/
 npm run generate:icons  # Regenerates 16/48/128 PNG icons in public/icons/
@@ -28,4 +28,4 @@ npm run generate:icons  # Regenerates 16/48/128 PNG icons in public/icons/
 2. **Safari Userscripts lexical `GM`**: always resolve `typeof GM !== "undefined" ? GM : undefined` first in `src/userscript/gm-api.ts`; Safari Userscripts injects `GM` as a script-scoped lexical binding rather than a `window` property.
 3. **Ollama vs OpenAI thinking suppression**: `src/background/engines/openai.ts` routes `:11434` to native `/api/chat` (`think: false`, `keep_alive: "10m"`) and sends `reasoning_effort: "none"` (with HTTP `400` strip-and-retry fallback) to generic `/chat/completions` gateways.
 4. **DOM hot-path discipline**: never call `document.cloneNode(true)` or per-element `getBoundingClientRect()` during traversal; cache `getComputedStyle` once per element in a `WeakMap`.
-5. **Runtime mutual exclusion**: never enable the Userscript and the native Xcode extension on the same tab simultaneously.
+5. **Runtime mutual exclusion**: never enable the Userscript and the native Xcode extension on the same tab simultaneously; both entrypoints enforce a DOM-level `data-st-active-runtime` (`document.documentElement.dataset.stActiveRuntime`) lock to skip double-mounting.

@@ -24,6 +24,8 @@ export {
 
 const BOOTSTRAP_CLEANUP_KEY = "__stContentCleanup"
 const LEGACY_BOOTSTRAP_GLOBAL_KEY = "__stContentBootstrapped"
+const ACTIVE_RUNTIME_ATTR = "data-st-active-runtime"
+const EXTENSION_RUNTIME_ID = "extension"
 
 function runSafely(fn: () => void): void {
   try {
@@ -46,6 +48,15 @@ export function bootstrapContent(): (() => void) | undefined {
     runSafely(prevCleanup as () => void)
   }
   Reflect.deleteProperty(globalThis, LEGACY_BOOTSTRAP_GLOBAL_KEY)
+
+  const activeRuntime = document.documentElement?.getAttribute(ACTIVE_RUNTIME_ATTR)
+  if (activeRuntime && activeRuntime !== EXTENSION_RUNTIME_ID) {
+    console.warn(
+      `[Safari Translator] Skipping extension content script because ${activeRuntime} runtime is already active on this page.`,
+    )
+    return undefined
+  }
+  document.documentElement?.setAttribute(ACTIVE_RUNTIME_ATTR, EXTENSION_RUNTIME_ID)
 
   const session = new PageTranslatorSession()
 
@@ -78,6 +89,9 @@ export function bootstrapContent(): (() => void) | undefined {
     if (Reflect.get(globalThis, BOOTSTRAP_CLEANUP_KEY) === cleanup) {
       Reflect.deleteProperty(globalThis, BOOTSTRAP_CLEANUP_KEY)
     }
+    if (document.documentElement?.getAttribute(ACTIVE_RUNTIME_ATTR) === EXTENSION_RUNTIME_ID) {
+      document.documentElement.removeAttribute(ACTIVE_RUNTIME_ATTR)
+    }
     runSafely(unlistenMessages)
     runSafely(unlistenStorage)
     runSafely(unbindNavigation)
@@ -88,4 +102,6 @@ export function bootstrapContent(): (() => void) | undefined {
   return cleanup
 }
 
-bootstrapContent()
+if (import.meta.env?.MODE !== "test") {
+  bootstrapContent()
+}

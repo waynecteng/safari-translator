@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { TranslationCache } from "@/background/cache"
 import { ProxyFetchError, setProxyJsonTransport } from "@/background/proxy-fetch"
 import { BILINGUAL_WRAPPER_CLASS } from "@/content/dom/filter"
+import { bootstrapContent } from "@/content/index"
 import { DEFAULT_SETTINGS, STORAGE_SETTINGS_KEY } from "@/shared/config"
 import type { GmBridge } from "@/userscript/gm-api"
 import { UserscriptSettingsStore } from "@/userscript/gm-settings"
@@ -166,6 +167,7 @@ describe("Userscript UI, Shadow DOM isolation, and translation flow", () => {
     teardown = undefined
     setProxyJsonTransport(null)
     document.getElementById("st-userscript-root")?.remove()
+    document.documentElement.removeAttribute("data-st-active-runtime")
   })
 
   it("one-click translates/reverts via capsule without opening panel, opens panel via right-click/Alt+P, and guards inputs", async () => {
@@ -604,5 +606,47 @@ describe("Userscript UI, Shadow DOM isolation, and translation flow", () => {
       url: "https://api.example.com/v1/chat/completions",
       auth: "Bearer sk-VALID-KEY",
     })
+  })
+
+  it("enforces mutual exclusion via data-st-active-runtime between extension content script and userscript", async () => {
+    document.body.innerHTML = `<main><article><p>Mutual exclusion check paragraph.</p></article></main>`
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+    const { gm } = createMemoryGmBridge()
+
+    try {
+      // 1) Extension mounts first -> blocks userscript from double-mounting UI/session
+      const cleanupContent = bootstrapContent()
+      expect(typeof cleanupContent).toBe("function")
+      expect(document.documentElement.dataset.stActiveRuntime).toBe("extension")
+
+      const skippedUserscript = bootstrapUserscript({ gm, cache: new TranslationCache() })
+      expect(skippedUserscript).toBeUndefined()
+      expect(warnSpy).toHaveBeenCalledTimes(1)
+      await flushAsync(2)
+      expect(document.getElementById("st-userscript-root")).toBeNull()
+
+      // Teardown extension -> releases lock so userscript can mount cleanly
+      cleanupContent?.()
+      expect(document.documentElement.dataset.stActiveRuntime).toBeUndefined()
+
+      teardown = bootstrapUserscript({ gm, cache: new TranslationCache() })
+      expect(typeof teardown).toBe("function")
+      expect(document.documentElement.dataset.stActiveRuntime).toBe("userscript")
+      await flushAsync(2)
+      expect(document.getElementById("st-userscript-root")).not.toBeNull()
+
+      // 2) Userscript active -> blocks extension content script from mounting a second session
+      const skippedContent = bootstrapContent()
+      expect(skippedContent).toBeUndefined()
+      expect(warnSpy).toHaveBeenCalledTimes(2)
+      expect(document.documentElement.dataset.stActiveRuntime).toBe("userscript")
+
+      // Teardown userscript -> releases lock cleanly
+      teardown?.()
+      teardown = undefined
+      expect(document.documentElement.dataset.stActiveRuntime).toBeUndefined()
+    } finally {
+      warnSpy.mockRestore()
+    }
   })
 })

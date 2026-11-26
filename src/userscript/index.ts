@@ -21,6 +21,8 @@ import { mountUserscriptUi, type MountedUserscriptUi } from "./ui"
 const DEFAULT_TEST_SAMPLE =
   "Streaming responses lower perceived latency for users reading long articles."
 const CLEANUP_GLOBAL_KEY = "__stUserscriptCleanup"
+const ACTIVE_RUNTIME_ATTR = "data-st-active-runtime"
+const USERSCRIPT_RUNTIME_ID = "userscript"
 
 function runSafely(fn: () => void): void {
   try {
@@ -45,6 +47,15 @@ export function bootstrapUserscript(
   if (typeof prevCleanup === "function") {
     runSafely(prevCleanup as () => void)
   }
+
+  const activeRuntime = document.documentElement?.getAttribute(ACTIVE_RUNTIME_ATTR)
+  if (activeRuntime && activeRuntime !== USERSCRIPT_RUNTIME_ID) {
+    console.warn(
+      `[Safari Translator] Skipping userscript bootstrap because ${activeRuntime} runtime is already active on this page.`,
+    )
+    return undefined
+  }
+  document.documentElement?.setAttribute(ACTIVE_RUNTIME_ATTR, USERSCRIPT_RUNTIME_ID)
 
   const gm = options.gm ?? resolveGmBridge()
   installGmTransport(gm)
@@ -146,6 +157,9 @@ export function bootstrapUserscript(
     disposed = true
     if (Reflect.get(globalThis, CLEANUP_GLOBAL_KEY) === cleanup) {
       Reflect.deleteProperty(globalThis, CLEANUP_GLOBAL_KEY)
+    }
+    if (document.documentElement?.getAttribute(ACTIVE_RUNTIME_ATTR) === USERSCRIPT_RUNTIME_ID) {
+      document.documentElement.removeAttribute(ACTIVE_RUNTIME_ATTR)
     }
     runSafely(unsubStore)
     runSafely(unbindNavigation)

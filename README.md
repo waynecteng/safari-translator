@@ -34,7 +34,7 @@ safari-translator/
 ├── safari-host/          # Xcode native App Extension host project
 ├── scripts/              # Build, 7-bit ASCII escaper, safari-convert wrapper & icon generator
 ├── public/               # Extension manifest (MV2) and icons
-└── tests/                # Vitest unit test suite (79 tests across 8 files)
+└── tests/                # Vitest unit test suite (80 tests across 8 files)
 ```
 
 ---
@@ -43,21 +43,21 @@ safari-translator/
 
 ### Prerequisites
 
-- Node.js >= 18
+- Node.js >= 24
 - macOS with Safari (plus Xcode 15+ only if building the native App Extension host)
 
 ### Setup & Verification
 
 ```bash
 npm install
-npm test                # Run 79 Vitest unit tests (8 test files)
+npm test                # Run 80 Vitest unit tests (8 test files)
 npm run typecheck       # Run strict TypeScript check
 npm run build           # Build dist/ (MV2 extension) and dist/userscript/safari-translator.user.js
 npm run safari:convert  # Sync dist/ into safari-host/ while stashing dist/userscript/ out of .appex
 npm run generate:icons  # Regenerate 16/48/128 PNG icons in public/icons/
 ```
 
-> **Important**: Do **not** enable the Userscript and the native Safari Web Extension on the same webpage at the same time, or both runtimes will inject into the DOM. Choose one deployment mode below.
+> **Important**: Choose **one** deployment mode below rather than enabling both the Userscript and the native Safari Web Extension simultaneously (a DOM-level `data-st-active-runtime` guard automatically skips the second runtime if both are active on the same tab).
 
 ---
 
