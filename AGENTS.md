@@ -7,8 +7,9 @@ Dual-output Safari webpage translator (zero-signing single-file Userscript + nat
 Run `typecheck`, `test`, and `build` before claiming any change is complete (use the last two scripts when updating `safari-host/` or icons):
 
 ```bash
+npm run check           # Runs typecheck (tsc --noEmit) + Vitest suite (82 unit tests across 9 files)
 npm run typecheck       # tsc --noEmit (strict TypeScript)
-npm test                # Vitest suite (80 unit tests across 8 files)
+npm test                # Vitest suite (82 unit tests across 9 files)
 npm run build           # Builds dist/ (MV2 extension) + dist/userscript/safari-translator.user.js
 npm run safari:convert  # Regenerates safari-host/ via safari-web-extension-converter without bundling dist/userscript/
 npm run generate:icons  # Regenerates 16/48/128 PNG icons in public/icons/

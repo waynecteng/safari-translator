@@ -33,6 +33,9 @@ DerivedData/
 # Local secrets, overrides, and databases (preserve example templates)
 .env*
 *.local.*
+*.secret*
+*.pem
+*.key
 !.env.example
 !.env.*.example
 /data/

@@ -11,6 +11,7 @@
     "generate:icons": "node scripts/generate-icons.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "check": "npm run typecheck && npm test",
     "build": "node scripts/build.mjs",
     "safari:convert": "node scripts/safari-convert.mjs"
   },

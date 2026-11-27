@@ -34,7 +34,7 @@ safari-translator/
 ├── safari-host/          # Xcode native App Extension host project
 ├── scripts/              # Build, 7-bit ASCII escaper, safari-convert wrapper & icon generator
 ├── public/               # Extension manifest (MV2) and icons
-└── tests/                # Vitest unit test suite (80 tests across 8 files)
+└── tests/                # Vitest unit test suite (82 tests across 9 files)
 ```
 
 ---
@@ -50,7 +50,8 @@ safari-translator/
 
 ```bash
 npm install
-npm test                # Run 80 Vitest unit tests (8 test files)
+npm run check           # Run strict TypeScript check + all 82 Vitest unit tests (9 test files)
+npm test                # Run 82 Vitest unit tests (9 test files)
 npm run typecheck       # Run strict TypeScript check
 npm run build           # Build dist/ (MV2 extension) and dist/userscript/safari-translator.user.js
 npm run safari:convert  # Sync dist/ into safari-host/ while stashing dist/userscript/ out of .appex
